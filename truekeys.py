@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""TrueKeys - show your keystrokes on screen, exactly as typed.
+
+Lowercase stays lowercase, uppercase stays uppercase. Runs on Windows and macOS.
+Settings live in truekeys_settings.json (created on first run, reloaded on save).
+
+    pip install pynput
+    python truekeys.py
+
+Right-click the overlay for the menu and Settings. Drag it to move it.
+"""
+import json
+import os
+import queue
+import subprocess
+import sys
+import time
+
+from pynput import keyboard
+from pynput.keyboard import Key
+
+APP = "TrueKeys"
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform.startswith("win")
+SETTINGS_NAME = "truekeys_settings.json"
+
+DEFAULTS = {
+    "font_family": "",               # "" = Consolas (Windows) / Menlo (Mac)
+    "font_size": 40,
+    "bold": True,
+    "text_color": "#FFFFFF",
+    "background_color": "#1E1E1E",
+    "opacity": 0.88,                 # 0.2 - 1.0
+    "padding": 18,
+    "position": "bottom-center",     # top/bottom + left/center/right, or "custom" (set by dragging)
+    "margin": 80,                    # distance from the screen edge, in pixels
+    "custom_x": None,
+    "custom_y": None,
+    "clear_after_seconds": 3.0,      # 0 = never clear
+    "max_characters": 40,
+    "space_symbol": "␣",        # what a typed space looks like; use " " for a plain gap
+    "clear_on_enter": True,          # start a fresh line after Enter
+    "show_special_keys": True,       # Enter, Backspace, Tab, arrows, F-keys...
+    "show_modifier_combos": True,    # Ctrl+C, Cmd+Tab...
+    "combo_uppercase": True,         # Ctrl+C (true) or Ctrl+c (false)
+    "modifier_style": "auto",        # "auto", "words" (Ctrl+C) or "symbols" (mac-style)
+    "pause_hotkey": "f9",            # e.g. "f9" or "ctrl+shift+f9"; hides typing (passwords!)
+    "key_labels": {},                # override any label, e.g. {"enter": "Enter", "backspace": "Bksp"}
+}
+
+KEY_LABELS = {
+    "enter": "⏎", "backspace": "⌫", "tab": "⇥", "esc": "Esc",
+    "delete": "Del", "up": "↑", "down": "↓", "left": "←", "right": "→",
+    "page_up": "PgUp", "page_down": "PgDn", "home": "Home", "end": "End",
+    "caps_lock": "Caps", "insert": "Ins", "print_screen": "PrtSc", "space": "Space",
+    "menu": "Menu", "num_lock": "NumLk", "scroll_lock": "ScrLk", "pause": "Pause",
+}
+MOD_ORDER = ("ctrl", "alt", "shift", "cmd")
+MOD_WORDS = {"ctrl": "Ctrl", "alt": "Option" if IS_MAC else "Alt", "shift": "Shift",
+             "cmd": "Cmd" if IS_MAC else ("Win" if IS_WIN else "Super")}
+MOD_SYMBOLS = {"ctrl": "⌃", "alt": "⌥", "shift": "⇧", "cmd": "⌘"}
+
+MODIFIER_KEYS = {}
+for _name, _mod in (("ctrl", "ctrl"), ("ctrl_l", "ctrl"), ("ctrl_r", "ctrl"),
+                    ("alt", "alt"), ("alt_l", "alt"), ("alt_r", "alt"), ("alt_gr", "altgr"),
+                    ("shift", "shift"), ("shift_l", "shift"), ("shift_r", "shift"),
+                    ("cmd", "cmd"), ("cmd_l", "cmd"), ("cmd_r", "cmd")):
+    _k = getattr(Key, _name, None)
+    if _k is not None:
+        MODIFIER_KEYS.setdefault(_k, _mod)
+if IS_MAC:  # on a Mac, right Option is just Option
+    MODIFIER_KEYS[Key.alt_r] = "alt"
+    if getattr(Key, "alt_gr", None) is not None:
+        MODIFIER_KEYS[Key.alt_gr] = "alt"
+
+
+# ----------------------------------------------------------------- settings
+def settings_path():
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+        if IS_MAC and ".app/Contents/MacOS" in base:
+            base = os.path.abspath(os.path.join(base, "..", "..", ".."))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    if not os.access(base, os.W_OK) or "AppTranslocation" in base:
+        base = os.path.expanduser("~")
+    return os.path.join(base, SETTINGS_NAME)
+
+
+def load_settings(path):
+    """Returns (settings, error_message_or_None)."""
+    cfg = dict(DEFAULTS)
+    if not os.path.exists(path):
+        save_settings(path, cfg)
+        return cfg, None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("settings must be a JSON object")
+        cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+        return cfg, None
+    except Exception as e:  # bad JSON: keep running on defaults
+        return cfg, str(e)
+
+
+def save_settings(path, cfg):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+# -------------------------------------------------------------- key logic
+class Interpreter:
+    """Turns raw key events into the text shown on screen. No GUI code here."""
+
+    STALE_SECONDS = 2.5
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.mods = {}        # modifier name -> time last seen pressed
+        self.tokens = []      # [kind, text, count]; kind is "char" or "key"
+        self.fresh_line = False
+
+    # --- modifiers
+    def mod_down(self, mod):
+        self.mods[mod] = time.time()
+
+    def mod_up(self, mod):
+        self.mods.pop(mod, None)
+
+    def held(self):
+        if IS_WIN:
+            # Windows repeats held modifiers, so one that has gone quiet is a missed
+            # key-up (e.g. after Win+L). Drop it rather than show phantom combos.
+            now = time.time()
+            for m in [m for m, t in self.mods.items() if now - t > self.STALE_SECONDS]:
+                del self.mods[m]
+        return set(self.mods)
+
+    # --- helpers
+    def _mod_text(self, mods, label):
+        style = self.cfg.get("modifier_style", "auto")
+        symbols = style == "symbols" or (style == "auto" and IS_MAC)
+        names = [m for m in MOD_ORDER if m in mods]
+        if symbols:
+            return "".join(MOD_SYMBOLS[m] for m in names) + label
+        return "+".join([MOD_WORDS[m] for m in names] + [label])
+
+    @staticmethod
+    def _char_of(key, in_combo):
+        ch = getattr(key, "char", None)
+        vk = getattr(key, "vk", None)
+        if IS_WIN and vk is not None:
+            if in_combo and 65 <= vk <= 90:
+                return chr(vk).lower()
+            if in_combo and 48 <= vk <= 57:
+                return chr(vk)
+            if ch is None and 96 <= vk <= 105:      # number pad
+                return str(vk - 96)
+        if not ch:
+            return None
+        if len(ch) == 1 and ord(ch) < 32:           # Ctrl+letter arrives as a control code
+            ch = chr(ord(ch) + 96)
+        return ch
+
+    @staticmethod
+    def key_name(key):
+        """Lowercase name used for hotkey matching."""
+        if isinstance(key, Key):
+            return key.name
+        ch = Interpreter._char_of(key, True)
+        return ch.lower() if ch else None
+
+    def is_hotkey(self, key):
+        spec = str(self.cfg.get("pause_hotkey") or "").lower().replace(" ", "")
+        if not spec:
+            return False
+        parts = spec.split("+")
+        alias = {"control": "ctrl", "option": "alt", "command": "cmd", "win": "cmd", "super": "cmd"}
+        want = {alias.get(p, p) for p in parts[:-1]}
+        have = {m for m in self.held() if m in MOD_ORDER}
+        return self.key_name(key) == parts[-1] and want == have
+
+    def _add(self, kind, text):
+        if kind == "key" and self.tokens and self.tokens[-1][0] == "key" and self.tokens[-1][1] == text:
+            self.tokens[-1][2] += 1
+        else:
+            self.tokens.append([kind, text, 1])
+        limit = max(5, int(self.cfg.get("max_characters", 40)))
+        while len(self.tokens) > 1 and len(self.render()) > limit:
+            self.tokens.pop(0)
+
+    # --- main entry: a non-modifier key went down. Returns True if the display changed.
+    def feed(self, key):
+        cfg = self.cfg
+        held = self.held()
+        combo = set() if "altgr" in held else {m for m in ("ctrl", "alt", "cmd") if m in held}
+        is_special = isinstance(key, Key)
+        if IS_MAC and combo == {"alt"} and not is_special:
+            combo = set()                 # Option+key types a real character on a Mac
+        shift = {"shift"} if "shift" in held else set()
+
+        if is_special:
+            name = key.name
+            if name == "space" and not combo:
+                kind, text = "char", str(cfg.get("space_symbol", " ")) or " "
+            else:
+                if combo and not cfg.get("show_modifier_combos", True):
+                    return False
+                if not combo and not cfg.get("show_special_keys", True):
+                    return False
+                labels = dict(KEY_LABELS)
+                labels.update(cfg.get("key_labels") or {})
+                label = labels.get(name, name.replace("_", " ").title())
+                mods = combo | shift
+                kind, text = "key", (self._mod_text(mods, label) if mods else label)
+        else:
+            ch = self._char_of(key, bool(combo))
+            if ch is None:
+                return False
+            if ch == " " and not combo:
+                ch = str(cfg.get("space_symbol", " ")) or " "
+            if combo:
+                if not cfg.get("show_modifier_combos", True):
+                    return False
+                if cfg.get("combo_uppercase", True) and len(ch) == 1:
+                    ch = ch.upper()
+                kind, text = "key", self._mod_text(combo | shift, ch)
+            else:
+                kind, text = "char", ch   # exactly as typed: case comes from the OS
+
+        if self.fresh_line:
+            self.tokens = []
+            self.fresh_line = False
+        self._add(kind, text)
+        if is_special and key.name == "enter" and not combo and cfg.get("clear_on_enter", True):
+            self.fresh_line = True
+        return True
+
+    def clear(self):
+        self.tokens = []
+        self.fresh_line = False
+
+    def render(self):
+        out = ""
+        for kind, text, count in self.tokens:
+            if kind == "key":
+                if out and not out.endswith(" "):
+                    out += " "
+                out += text + ("×%d" % count if count > 1 else "") + " "
+            else:
+                out += text
+        return out.rstrip(" ") if self.tokens and self.tokens[-1][0] == "key" else out
+
+
+# ------------------------------------------------------------ key listener
+def make_listener(on_press, on_release):
+    """Create the global key listener. Must be called from the main thread."""
+    if IS_MAC:
+        try:
+            # Read the keyboard layout on the main thread; recent macOS versions
+            # crash if a background thread does it (pynput's default behaviour).
+            from pynput._util import darwin as _darwin
+            from pynput._util.darwin import ListenerMixin
+            with _darwin.keycode_context() as ctx:
+                layout = ctx
+
+            class MacListener(keyboard.Listener):
+                def _run(self):
+                    self._context = layout
+                    try:
+                        ListenerMixin._run(self)
+                    finally:
+                        self._context = None
+
+            return MacListener(on_press=on_press, on_release=on_release)
+        except Exception:
+            pass
+    return keyboard.Listener(on_press=on_press, on_release=on_release)
+
+
+# --------------------------------------------------------------------- GUI
+class App:
+    OFFSCREEN = "+-20000+-20000"
+
+    def __init__(self):
+        import tkinter as tk
+        from tkinter import font as tkfont
+        self.tk, self.tkfont = tk, tkfont
+
+        self.path = settings_path()
+        self.cfg, err = load_settings(self.path)
+        self.mtime = self._mtime()
+        self.interp = Interpreter(self.cfg)
+        self.events = queue.Queue()
+        self.paused = False
+        self.last_key = 0.0
+        self.notice, self.notice_until = "", 0.0
+        self.dragging = None
+        self.shown_text = None
+        self.next_reload_check = 0.0
+        self.settings_win = None
+        self.vars = {}
+        self._loading = False
+
+        self.root = tk.Tk()
+        self.root.title(APP)
+        self.root.geometry(self.OFFSCREEN)
+        self.root.update_idletasks()
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.label = tk.Label(self.root, text="", anchor="center")
+        self.label.pack()
+        self.apply_style()
+
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="Pause / resume", command=self.toggle_pause)
+        self.menu.add_command(label="Settings\u2026", command=self.open_settings_window)
+        self.menu.add_command(label="Reset position", command=self.reset_position)
+        self.menu.add_separator()
+        self.menu.add_command(label="Quit " + APP, command=self.quit)
+        for widget in (self.root, self.label):
+            widget.bind("<ButtonPress-1>", self.drag_start)
+            widget.bind("<B1-Motion>", self.drag_move)
+            widget.bind("<ButtonRelease-1>", self.drag_end)
+            for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+                widget.bind(seq, self.show_menu)
+
+        self.listener = make_listener(
+            lambda k, *a: self.events.put(("down", k)),
+            lambda k, *a: self.events.put(("up", k)))
+        self.listener.start()
+
+        hot = str(self.cfg.get("pause_hotkey") or "").upper()
+        self.say("Settings file has an error - using defaults" if err else
+                 "%s ready · right-click for menu%s" % (APP, " · %s pauses" % hot if hot else ""), 5)
+        if IS_MAC:
+            self.root.after(1500, self.check_mac_permission)
+            for cmd in ("tk::mac::ReopenApplication", "tk::mac::ShowPreferences"):
+                try:   # clicking the Dock icon, or TrueKeys > Settings, opens the settings window
+                    self.root.createcommand(cmd, self.open_settings_window)
+                except Exception:
+                    pass
+            try:
+                self.root.createcommand("tk::mac::Quit", self.quit)
+            except Exception:
+                pass
+        self.root.after(20, self.tick)
+
+    # --- settings
+    def _mtime(self):
+        try:
+            return os.path.getmtime(self.path)
+        except OSError:
+            return 0
+
+    def apply_style(self):
+        c = self.cfg
+        family = c.get("font_family") or ("Menlo" if IS_MAC else "Consolas" if IS_WIN else "DejaVu Sans Mono")
+        try:
+            font = self.tkfont.Font(family=family, size=int(c.get("font_size", 40)),
+                                    weight="bold" if c.get("bold", True) else "normal")
+            pad = int(c.get("padding", 18))
+            self.label.configure(font=font, fg=c.get("text_color", "#FFFFFF"),
+                                 bg=c.get("background_color", "#1E1E1E"), padx=pad, pady=pad // 2)
+            self.root.configure(bg=c.get("background_color", "#1E1E1E"))
+            self.root.attributes("-alpha", min(1.0, max(0.2, float(c.get("opacity", 0.88)))))
+        except Exception:
+            self.say("A setting has a bad value - check colors and sizes", 6)
+        self.shown_text = None
+
+    def reload_if_changed(self):
+        m = self._mtime()
+        if m != self.mtime:
+            self.mtime = m
+            self.cfg, err = load_settings(self.path)
+            self.interp.cfg = self.cfg
+            self.apply_style()
+            self.sync_vars()
+            if err:
+                self.say("Settings file has an error: " + err[:60], 4)
+
+    def open_settings(self):
+        try:
+            if IS_WIN:
+                os.startfile(self.path)  # noqa
+            elif IS_MAC:
+                subprocess.Popen(["open", "-t", self.path])
+            else:
+                subprocess.Popen(["xdg-open", self.path])
+        except Exception:
+            self.say("Settings are at " + self.path, 8)
+
+    def reset_position(self):
+        self.cfg.update(position="bottom-center", custom_x=None, custom_y=None)
+        save_settings(self.path, self.cfg)
+        self.mtime = self._mtime()
+        self.shown_text = None
+        self.sync_vars()
+
+
+    # --- settings window
+    POSITIONS = ["bottom-center", "bottom-left", "bottom-right",
+                 "top-center", "top-left", "top-right", "custom"]
+    SPACE_CHOICES = {"␣  (open box)": "␣", "·  (dot)": "·", "blank gap": " "}
+    STYLE_CHOICES = {"Automatic": "auto", "Words (Ctrl+C)": "words", "Symbols (⌘C)": "symbols"}
+
+    def preview_text(self):
+        i = Interpreter(self.cfg)
+        sample = "Hello" + str(self.cfg.get("space_symbol", " ")) + "World"
+        return sample + " " + i._mod_text({"ctrl"}, "C" if self.cfg.get("combo_uppercase", True) else "c")
+
+    def open_settings_window(self, *_):
+        tk = self.tk
+        from tkinter import ttk, colorchooser
+        if self.settings_win is not None:
+            self.settings_win.deiconify()
+            self.settings_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self.settings_win = win
+        win.title(APP + " Settings")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", self.close_settings_window)
+        frm = ttk.Frame(win, padding=16)
+        frm.grid(sticky="nsew")
+        v = self.vars = {}
+        row = [0]
+
+        def add(label, widget_factory):
+            ttk.Label(frm, text=label).grid(row=row[0], column=0, sticky="w", padx=(0, 12), pady=4)
+            w = widget_factory()
+            w.grid(row=row[0], column=1, sticky="w", pady=4)
+            row[0] += 1
+            return w
+
+        head_font = self.tkfont.nametofont("TkDefaultFont").copy()
+        head_font.configure(weight="bold")
+        win._head_font = head_font          # keep a reference so Tk doesn't drop it
+
+        def heading(text):
+            ttk.Label(frm, text=text, font=head_font).grid(
+                row=row[0], column=0, columnspan=2, sticky="w", pady=(12 if row[0] else 0, 2))
+            row[0] += 1
+
+        def color_button(key):
+            def pick():
+                chosen = colorchooser.askcolor(color=v[key].get(), parent=win, title="Choose color")[1]
+                if chosen:
+                    v[key].set(chosen.upper())
+            f = ttk.Frame(frm)
+            sw = tk.Label(f, width=3, relief="solid", borderwidth=1)
+            sw.pack(side="left", padx=(0, 8))
+            ttk.Button(f, text="Choose…", command=pick).pack(side="left")
+            v[key + "_swatch"] = sw
+            return f
+
+        def check(key, text):
+            ttk.Checkbutton(frm, text=text, variable=v[key]).grid(
+                row=row[0], column=0, columnspan=2, sticky="w", pady=2)
+            row[0] += 1
+
+        v["font_family"] = tk.StringVar()
+        v["font_size"] = tk.StringVar()
+        v["bold"] = tk.BooleanVar()
+        v["text_color"] = tk.StringVar()
+        v["background_color"] = tk.StringVar()
+        v["opacity"] = tk.DoubleVar()
+        v["position"] = tk.StringVar()
+        v["margin"] = tk.StringVar()
+        v["clear_after_seconds"] = tk.StringVar()
+        v["max_characters"] = tk.StringVar()
+        v["space_symbol"] = tk.StringVar()
+        v["modifier_style"] = tk.StringVar()
+        v["pause_hotkey"] = tk.StringVar()
+        for k in ("clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
+            v[k] = tk.BooleanVar()
+
+        heading("Appearance")
+        families = sorted({f for f in self.tkfont.families() if not f.startswith("@")}, key=str.lower)
+        add("Font", lambda: ttk.Combobox(frm, textvariable=v["font_family"], values=families, width=26))
+        add("Size", lambda: ttk.Spinbox(frm, textvariable=v["font_size"], from_=10, to=200, width=6))
+        check("bold", "Bold")
+        add("Text color", lambda: color_button("text_color"))
+        add("Background", lambda: color_button("background_color"))
+        add("Opacity", lambda: ttk.Scale(frm, variable=v["opacity"], from_=0.2, to=1.0, length=180))
+
+        heading("Placement")
+        add("Position", lambda: ttk.Combobox(frm, textvariable=v["position"], values=self.POSITIONS,
+                                             state="readonly", width=16))
+        add("Distance from edge", lambda: ttk.Spinbox(frm, textvariable=v["margin"], from_=0, to=1000,
+                                                      increment=10, width=6))
+        ttk.Label(frm, text="You can also drag the overlay itself.", foreground="gray").grid(
+            row=row[0], column=0, columnspan=2, sticky="w")
+        row[0] += 1
+
+        heading("Behavior")
+        add("Clear after (seconds, 0 = never)", lambda: ttk.Spinbox(
+            frm, textvariable=v["clear_after_seconds"], from_=0, to=60, increment=0.5, width=6))
+        add("Characters kept on screen", lambda: ttk.Spinbox(
+            frm, textvariable=v["max_characters"], from_=5, to=200, width=6))
+        add("Show a typed space as", lambda: ttk.Combobox(
+            frm, textvariable=v["space_symbol"], values=list(self.SPACE_CHOICES), state="readonly", width=16))
+        add("Shortcut style", lambda: ttk.Combobox(
+            frm, textvariable=v["modifier_style"], values=list(self.STYLE_CHOICES), state="readonly", width=16))
+        check("clear_on_enter", "Start a fresh line after Enter")
+        check("show_special_keys", "Show special keys (Enter, Backspace, Tab, arrows)")
+        check("show_modifier_combos", "Show shortcuts (Ctrl+C, ⌘Tab)")
+        check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
+        add("Pause shortcut (e.g. f9, ctrl+shift+f9)", lambda: ttk.Entry(frm, textvariable=v["pause_hotkey"], width=18))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=row[0], column=0, columnspan=2, sticky="e", pady=(16, 0))
+        ttk.Button(btns, text="Reset to defaults", command=self.reset_defaults).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Done", command=self.close_settings_window).pack(side="left")
+
+        self.sync_vars()
+        for key, var in v.items():
+            if not key.endswith("_swatch"):
+                var.trace_add("write", self.on_setting_changed)
+        self.shown_text = None
+        win.lift()
+
+    def close_settings_window(self):
+        if self.settings_win is not None:
+            self.settings_win.destroy()
+        self.settings_win, self.vars = None, {}
+        self.shown_text = None
+
+    def sync_vars(self):
+        """Copy the current settings into the settings window, if it is open."""
+        v, c = self.vars, self.cfg
+        if not v:
+            return
+        self._loading = True
+        try:
+            shown_font = c.get("font_family") or ("Menlo" if IS_MAC else "Consolas" if IS_WIN else "DejaVu Sans Mono")
+            v["font_family"].set(shown_font)
+            for k in ("font_size", "margin", "clear_after_seconds", "max_characters", "pause_hotkey"):
+                v[k].set(str(c.get(k, DEFAULTS[k]) if c.get(k) is not None else ""))
+            for k in ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
+                v[k].set(bool(c.get(k, DEFAULTS[k])))
+            for k in ("text_color", "background_color"):
+                v[k].set(str(c.get(k, DEFAULTS[k])))
+                try:
+                    v[k + "_swatch"].configure(bg=v[k].get())
+                except Exception:
+                    pass
+            try:
+                v["opacity"].set(float(c.get("opacity", 0.88)))
+            except (TypeError, ValueError):
+                v["opacity"].set(0.88)
+            pos = c.get("position", "bottom-center")
+            v["position"].set(pos if pos in self.POSITIONS else "bottom-center")
+            space = {val: name for name, val in self.SPACE_CHOICES.items()}
+            v["space_symbol"].set(space.get(c.get("space_symbol"), list(self.SPACE_CHOICES)[0]))
+            style = {val: name for name, val in self.STYLE_CHOICES.items()}
+            v["modifier_style"].set(style.get(c.get("modifier_style"), "Automatic"))
+        finally:
+            self._loading = False
+
+    def on_setting_changed(self, *_):
+        """A control in the settings window changed: apply it live and save."""
+        if self._loading or not self.vars:
+            return
+        v, c = self.vars, self.cfg
+
+        def number(key, cast, low, high):
+            try:
+                val = cast(v[key].get())
+            except Exception:
+                return                      # half-typed number: keep the old value
+            c[key] = min(high, max(low, val))
+
+        number("font_size", int, 6, 300)
+        number("margin", int, 0, 5000)
+        number("max_characters", int, 5, 500)
+        number("clear_after_seconds", float, 0, 3600)
+        try:
+            c["opacity"] = round(min(1.0, max(0.2, float(v["opacity"].get()))), 2)
+        except Exception:
+            pass
+        if v["font_family"].get().strip():
+            c["font_family"] = v["font_family"].get().strip()
+        for k in ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
+            try:
+                c[k] = bool(v[k].get())
+            except Exception:
+                pass
+        for k in ("text_color", "background_color"):
+            val = v[k].get().strip()
+            try:
+                self.root.winfo_rgb(val)    # only accept a colour Tk understands
+                c[k] = val
+                v[k + "_swatch"].configure(bg=val)
+            except Exception:
+                pass
+        pos = v["position"].get()
+        if pos != "custom" or c.get("custom_x") is not None:
+            c["position"] = pos
+        c["space_symbol"] = self.SPACE_CHOICES.get(v["space_symbol"].get(), c.get("space_symbol", " "))
+        c["modifier_style"] = self.STYLE_CHOICES.get(v["modifier_style"].get(), "auto")
+        c["pause_hotkey"] = v["pause_hotkey"].get().strip().lower()
+        save_settings(self.path, c)
+        self.mtime = self._mtime()
+        self.apply_style()
+
+    def reset_defaults(self):
+        self.cfg = dict(DEFAULTS)
+        self.interp.cfg = self.cfg
+        save_settings(self.path, self.cfg)
+        self.mtime = self._mtime()
+        self.sync_vars()
+        self.apply_style()
+
+    # --- display
+    def say(self, text, seconds):
+        self.notice, self.notice_until = text, time.time() + seconds
+        self.shown_text = None
+
+    def refresh(self):
+        now = time.time()
+        if self.notice and now < self.notice_until:
+            text = self.notice
+        elif self.paused:
+            text = "⏸ paused"
+        else:
+            text = self.interp.render()
+            if not text and self.settings_win is not None:
+                text = self.preview_text()
+        if text == self.shown_text or self.dragging:
+            return
+        self.shown_text = text
+        if not text:
+            self.root.geometry(self.OFFSCREEN)   # hidden: nothing to click on by accident
+            return
+        self.label.configure(text=text)
+        self.root.update_idletasks()
+        w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        c = self.cfg
+        m = int(c.get("margin", 80))
+        if c.get("position") == "custom" and c.get("custom_x") is not None:
+            cx, y = int(c["custom_x"]), int(c.get("custom_y") or 0)
+        else:
+            vert, _, horiz = str(c.get("position", "bottom-center")).partition("-")
+            cx = m + w // 2 if horiz == "left" else sw - m - w // 2 if horiz == "right" else sw // 2
+            y = m if vert == "top" else sh - m - h
+        self.root.geometry("+%d+%d" % (cx - w // 2, y))
+        self.root.attributes("-topmost", True)
+        self.root.lift()
+
+    # --- mouse
+    def drag_start(self, e):
+        self.dragging = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+
+    def drag_move(self, e):
+        if self.dragging:
+            self.root.geometry("+%d+%d" % (e.x_root - self.dragging[0], e.y_root - self.dragging[1]))
+
+    def drag_end(self, _e):
+        if not self.dragging:
+            return
+        self.dragging = None
+        self.cfg.update(position="custom",
+                        custom_x=self.root.winfo_x() + self.root.winfo_width() // 2,
+                        custom_y=self.root.winfo_y())
+        save_settings(self.path, self.cfg)
+        self.mtime = self._mtime()
+        self.sync_vars()
+
+    def show_menu(self, e):
+        self.dragging = None
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+
+    # --- behaviour
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.interp.clear()
+        self.notice = ""
+        self.shown_text = None
+
+    def check_mac_permission(self):
+        # IS_TRUSTED only reflects the old Accessibility grant; on newer macOS
+        # Input Monitoring alone is enough, so only nag if no key has arrived.
+        if not getattr(self.listener, "IS_TRUSTED", True) and not self.last_key:
+            self.say("No keys showing? Allow this app (or Terminal) in System Settings "
+                     "\u203a Privacy & Security \u203a Input Monitoring, then restart it", 12)
+
+    def tick(self):
+        try:
+            while True:
+                kind, key = self.events.get_nowait()
+                if key is None:
+                    continue
+                mod = MODIFIER_KEYS.get(key)
+                if mod:
+                    (self.interp.mod_down if kind == "down" else self.interp.mod_up)(mod)
+                elif kind == "down":
+                    if self.interp.is_hotkey(key):
+                        self.toggle_pause()
+                    elif not self.paused and self.interp.feed(key):
+                        self.last_key = time.time()
+                        self.notice = ""
+        except queue.Empty:
+            pass
+        now = time.time()
+        idle = float(self.cfg.get("clear_after_seconds", 3) or 0)
+        if idle > 0 and self.interp.tokens and now - self.last_key > idle:
+            self.interp.clear()
+        if self.notice and now >= self.notice_until:
+            self.notice = ""
+            self.shown_text = None
+        if now >= self.next_reload_check:
+            self.next_reload_check = now + 1.0
+            self.reload_if_changed()
+        self.refresh()
+        self.root.after(20, self.tick)
+
+    def quit(self, *_):
+        try:
+            self.listener.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    App().run()

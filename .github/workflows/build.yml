@@ -1,0 +1,48 @@
+name: Build TrueKeys
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pynput pyinstaller
+      - name: Build Mac app (Apple Silicon)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --windowed --name TrueKeys \
+            --osx-bundle-identifier io.github.mqaissaunee-bcc.truekeys \
+            --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin \
+            truekeys.py
+          ditto -c -k --keepParent dist/TrueKeys.app TrueKeys-mac.zip
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        run: >
+          pyinstaller --onefile --windowed --name TrueKeys
+          --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32
+          truekeys.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrueKeys-${{ runner.os }}
+          path: |
+            TrueKeys-mac.zip
+            dist/TrueKeys.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TrueKeys-mac.zip
+            dist/TrueKeys.exe

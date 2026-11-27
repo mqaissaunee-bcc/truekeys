@@ -1,0 +1,47 @@
+"""Logic tests (no GUI). Run: xvfb-run python test_logic.py"""
+import truekeys as t
+from pynput.keyboard import Key, KeyCode
+
+K = KeyCode.from_char
+
+
+def new(**over):
+    cfg = dict(t.DEFAULTS); cfg.update(over)
+    return t.Interpreter(cfg)
+
+
+i = new()
+for ch in "ls": i.feed(K(ch))
+i.feed(Key.space); i.feed(K("-")); i.feed(K("L")); i.feed(K("a"))
+assert i.render() == "ls␣-La", repr(i.render())          # case preserved
+i.feed(Key.enter)
+assert i.render().endswith("⏎")
+i.feed(K("c")); assert i.render() == "c"                       # fresh line after Enter
+
+i = new(modifier_style="words")
+i.mod_down("ctrl"); i.feed(K("\x03")); i.mod_up("ctrl")       # Ctrl+C as control code
+assert i.render() == "Ctrl+C", repr(i.render())
+i.mod_down("ctrl"); i.mod_down("shift"); i.feed(K("T")); i.mods.clear()
+assert i.render() == "Ctrl+C Ctrl+Shift+T", repr(i.render())
+i.clear()
+for _ in range(3): i.feed(Key.backspace)
+assert i.render() == "⌫×3", repr(i.render())
+i.clear(); i.mod_down("shift"); i.feed(Key.tab); i.mods.clear()
+assert i.render() == "Shift+⇥"
+i.clear(); i.mod_down("shift"); i.feed(K("A")); i.mods.clear()
+assert i.render() == "A"                                       # Shift alone is not a combo
+
+i = new(modifier_style="words", combo_uppercase=False)
+i.mod_down("ctrl"); i.feed(K("c")); assert i.render() == "Ctrl+c"
+
+i = new(max_characters=10)
+for ch in "abcdefghijklmnop": i.feed(K(ch))
+assert i.render() == "ghijklmnop", repr(i.render())
+
+i = new(pause_hotkey="ctrl+shift+f9")
+assert not i.is_hotkey(Key.f9)
+i.mod_down("ctrl"); i.mod_down("shift"); assert i.is_hotkey(Key.f9)
+i = new(); assert i.is_hotkey(Key.f9) and not i.is_hotkey(Key.f8)
+
+i = new(); i.mod_down("altgr"); i.mod_down("ctrl"); i.feed(K("@")); assert i.render() == "@"
+print("all logic tests passed")
