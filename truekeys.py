@@ -618,16 +618,20 @@ class App:
         tk = self.tk
         from tkinter import ttk, colorchooser
         if self.settings_win is not None:
-            self.settings_win.deiconify()
-            self.settings_win.lift()
+            self.bring_forward(self.settings_win)
             return
         win = tk.Toplevel(self.root)
         self.settings_win = win
         win.title(APP + " Settings")
         win.resizable(False, False)
         win.protocol("WM_DELETE_WINDOW", self.close_settings_window)
-        frm = ttk.Frame(win, padding=16)
-        frm.grid(sticky="nsew")
+        outer = ttk.Frame(win, padding=16)
+        outer.grid(sticky="nsew")
+        left = ttk.Frame(outer)                # two columns, so it fits small screens
+        right = ttk.Frame(outer)
+        left.grid(row=0, column=0, sticky="n", padx=(0, 28))
+        right.grid(row=0, column=1, sticky="n")
+        frm = left
         v = self.vars = {}
         row = [0]
 
@@ -681,6 +685,14 @@ class App:
         for k in self.BOOL_KEYS:
             v[k] = tk.BooleanVar()
 
+        def hotkey_row():
+            f = ttk.Frame(frm)
+            self.hotkey_label = ttk.Label(f, width=14)
+            self.hotkey_label.pack(side="left", padx=(0, 8))
+            self.record_button = ttk.Button(f, text="Change…", command=self.start_recording)
+            self.record_button.pack(side="left")
+            return f
+
         heading("Appearance")
         families = sorted({f for f in self.tkfont.families() if not f.startswith("@")}, key=str.lower)
         add("Font", lambda: ttk.Combobox(frm, textvariable=v["font_family"], values=families, width=26))
@@ -699,6 +711,12 @@ class App:
             row=row[0], column=0, columnspan=2, sticky="w")
         row[0] += 1
 
+        heading("Privacy")
+        add("Pause shortcut", hotkey_row)
+        check("auto_hide_passwords", "Hide typing after sudo, su, ssh, passwd (until Enter)")
+
+        frm = right
+        row[0] = 0
         heading("Behavior")
         add("Clear after (seconds, 0 = never)", lambda: ttk.Spinbox(
             frm, textvariable=v["clear_after_seconds"], from_=0, to=60, increment=0.5, width=6))
@@ -713,21 +731,12 @@ class App:
         add("Keep earlier lines for (seconds)", lambda: ttk.Spinbox(
             frm, textvariable=v["history_seconds"], from_=1, to=600, increment=5, width=6))
         check("clear_on_enter", "Start a fresh line after Enter")
-        check("auto_hide_passwords", "Hide typing after sudo, su, ssh, passwd (until Enter)")
         check("show_special_keys", "Show special keys (Enter, Backspace, Tab, arrows)")
         check("show_modifier_combos", "Show shortcuts (Ctrl+C, ⌘Tab)")
         check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
-        def hotkey_row():
-            f = ttk.Frame(frm)
-            self.hotkey_label = ttk.Label(f, width=14)
-            self.hotkey_label.pack(side="left", padx=(0, 8))
-            self.record_button = ttk.Button(f, text="Change…", command=self.start_recording)
-            self.record_button.pack(side="left")
-            return f
-        add("Pause shortcut", hotkey_row)
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=row[0], column=0, columnspan=2, sticky="e", pady=(16, 0))
+        btns = ttk.Frame(outer)
+        btns.grid(row=1, column=0, columnspan=2, sticky="e", pady=(16, 0))
         ttk.Button(btns, text="Reset to defaults", command=self.reset_defaults).pack(side="left", padx=(0, 8))
         ttk.Button(btns, text="Done", command=self.close_settings_window).pack(side="left")
 
@@ -736,7 +745,25 @@ class App:
             if not key.endswith("_swatch"):
                 var.trace_add("write", self.on_setting_changed)
         self.shown_text = None
+        win.update_idletasks()                 # centre it on the screen and bring it forward
+        x = max(0, (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2)
+        y = max(0, (win.winfo_screenheight() - win.winfo_reqheight()) // 3)
+        win.geometry("+%d+%d" % (x, y))
+        self.bring_forward(win)
+
+    def bring_forward(self, win):
+        win.deiconify()
         win.lift()
+        if IS_MAC:
+            try:   # opened from the menu bar, the app may not be the active one
+                from AppKit import NSApplication
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            except Exception:
+                pass
+        try:
+            win.focus_force()
+        except Exception:
+            pass
 
     def start_recording(self):
         """Next key press (with any modifiers held) becomes the pause shortcut."""
@@ -1077,7 +1104,11 @@ def selftest(out_dir):
     step(10, lambda: typed("\nok"))
     step(300, lambda: note("unhidden after Enter", not app.interp.masked and app.interp.render() == "ok", repr(app.interp.render())))
     step(10, lambda: put(("cmd", "settings")))
-    step(600, lambda: note("settings window", app.settings_win is not None))
+    step(600, lambda: note("settings window", app.settings_win is not None and bool(app.settings_win.winfo_viewable()),
+                           "%s state=%s screen=%dx%d" % (app.settings_win.geometry(), app.settings_win.state(),
+                                                         app.root.winfo_screenwidth(), app.root.winfo_screenheight())))
+    step(10, lambda: note("settings fits screen", app.settings_win.winfo_reqheight() < app.root.winfo_screenheight() - 60,
+                          "%dx%d" % (app.settings_win.winfo_reqwidth(), app.settings_win.winfo_reqheight())))
     step(10, lambda: app.vars["font_size"].set("28"))
     step(10, lambda: app.vars["text_color"].set("#FFD400"))
     step(300, lambda: note("settings apply", app.cfg["font_size"] == 28 and app.cfg["text_color"] == "#FFD400"))
@@ -1085,10 +1116,12 @@ def selftest(out_dir):
     step(600, lambda: note("preview shown", bool(app.shown_text and app.shown_text[0].startswith("Hello")), repr(app.shown_text)))
     step(600, lambda: shot("2_settings"))
     step(10, app.close_settings_window)
+    step(10, lambda: typed("after"))
+    step(500, lambda: shot("3_after_settings"))
     if IS_MAC or IS_WIN:
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu pause", app.paused or app.status is None))
-        step(400, lambda: shot("3_paused"))
+        step(400, lambda: shot("4_paused"))
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu resume", not app.paused))
     step(10, lambda: put(("cmd", "quit")))
