@@ -41,7 +41,17 @@ assert i.render() == "ghijklmnop", repr(i.render())
 i = new(pause_hotkey="ctrl+shift+f9")
 assert not i.is_hotkey(Key.f9)
 i.mod_down("ctrl"); i.mod_down("shift"); assert i.is_hotkey(Key.f9)
-i = new(); assert i.is_hotkey(Key.f9) and not i.is_hotkey(Key.f8)
+i = new(); assert not i.is_hotkey(K("p"))
+i.mod_down("ctrl"); i.mod_down("alt"); assert i.is_hotkey(K("p")) and i.hotkey_spec(K("p")) == "ctrl+alt+p"
+i = new(pause_hotkey="f9"); assert i.is_hotkey(Key.f9) and not i.is_hotkey(Key.f8)
+i = new(modifier_style="words"); assert i.pretty_hotkey() in ("Ctrl+Alt+P", "Ctrl+Option+P")
+# Mac: Option changes the character, so match the physical key instead
+t.IS_MAC = True
+i = new(modifier_style="words"); i.mod_down("ctrl"); i.mod_down("alt")
+assert i.is_hotkey(KeyCode(vk=35, char="\u03c0")), "mac ctrl+option+p"
+i.cfg["pause_hotkey"] = ""; i.feed(KeyCode(vk=8, char="\u00e7")); assert i.render().endswith("+C"), repr(i.render())
+i = new(); i.mod_down("alt"); i.feed(KeyCode(vk=35, char="\u03c0")); assert i.render() == "\u03c0"
+t.IS_MAC = False
 
 i = new(); i.mod_down("altgr"); i.mod_down("ctrl"); i.feed(K("@")); assert i.render() == "@"
 print("all logic tests passed")

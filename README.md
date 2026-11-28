@@ -24,7 +24,8 @@ an update.
 ## Use it
 
 - Type anywhere; the overlay appears and clears after a few seconds.
-- **F9** pauses and resumes. Pause before typing a password.
+- **Ctrl+Option+P** (Ctrl+Alt+P on Windows) pauses and resumes. Pause before typing a
+  password. You can record a different shortcut in Settings.
 - Drag the overlay to move it.
 - Right-click the overlay for **Settings**, pause and quit. On a Mac, clicking the
   Dock icon also opens Settings.

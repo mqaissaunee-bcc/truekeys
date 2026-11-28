@@ -44,7 +44,8 @@ DEFAULTS = {
     "show_modifier_combos": True,    # Ctrl+C, Cmd+Tab...
     "combo_uppercase": True,         # Ctrl+C (true) or Ctrl+c (false)
     "modifier_style": "auto",        # "auto", "words" (Ctrl+C) or "symbols" (mac-style)
-    "pause_hotkey": "f9",            # e.g. "f9" or "ctrl+shift+f9"; hides typing (passwords!)
+    "pause_hotkey": "ctrl+alt+p",    # hides typing (passwords!); set it in the settings window
+    "settings_version": 2,
     "key_labels": {},                # override any label, e.g. {"enter": "Enter", "backspace": "Bksp"}
 }
 
@@ -59,6 +60,13 @@ MOD_ORDER = ("ctrl", "alt", "shift", "cmd")
 MOD_WORDS = {"ctrl": "Ctrl", "alt": "Option" if IS_MAC else "Alt", "shift": "Shift",
              "cmd": "Cmd" if IS_MAC else ("Win" if IS_WIN else "Super")}
 MOD_SYMBOLS = {"ctrl": "⌃", "alt": "⌥", "shift": "⇧", "cmd": "⌘"}
+
+# Physical key positions on a Mac (ANSI layout). Needed because holding Option
+# changes the character a key produces (Option+P types "π").
+MAC_VK = {0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g", 6: "z", 7: "x", 8: "c", 9: "v",
+          11: "b", 12: "q", 13: "w", 14: "e", 15: "r", 16: "y", 17: "t", 31: "o", 32: "u",
+          34: "i", 35: "p", 37: "l", 38: "j", 40: "k", 45: "n", 46: "m",
+          18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0"}
 
 MODIFIER_KEYS = {}
 for _name, _mod in (("ctrl", "ctrl"), ("ctrl_l", "ctrl"), ("ctrl_r", "ctrl"),
@@ -99,6 +107,10 @@ def load_settings(path):
         if not isinstance(data, dict):
             raise ValueError("settings must be a JSON object")
         cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+        if int(data.get("settings_version", 1) or 1) < 2:
+            if cfg.get("pause_hotkey") == "f9":      # old default; F-keys are media keys on a Mac
+                cfg["pause_hotkey"] = DEFAULTS["pause_hotkey"]
+            cfg["settings_version"] = 2
         return cfg, None
     except Exception as e:  # bad JSON: keep running on defaults
         return cfg, str(e)
@@ -150,9 +162,11 @@ class Interpreter:
         return "+".join([MOD_WORDS[m] for m in names] + [label])
 
     @staticmethod
-    def _char_of(key, in_combo):
+    def _char_of(key, in_combo, alt=False):
         ch = getattr(key, "char", None)
         vk = getattr(key, "vk", None)
+        if IS_MAC and in_combo and alt and vk in MAC_VK:
+            return MAC_VK[vk]
         if IS_WIN and vk is not None:
             if in_combo and 65 <= vk <= 90:
                 return chr(vk).lower()
@@ -167,12 +181,29 @@ class Interpreter:
         return ch
 
     @staticmethod
-    def key_name(key):
+    def key_name(key, alt=False):
         """Lowercase name used for hotkey matching."""
         if isinstance(key, Key):
             return key.name
-        ch = Interpreter._char_of(key, True)
-        return ch.lower() if ch else None
+        ch = Interpreter._char_of(key, True, alt)
+        return ch.lower() if ch and ch.strip() else None
+
+    def hotkey_spec(self, key):
+        """The shortcut being pressed right now, e.g. "ctrl+alt+p" (None if not usable)."""
+        held = self.held()
+        name = self.key_name(key, "alt" in held)
+        if not name:
+            return None
+        return "+".join([m for m in MOD_ORDER if m in held] + [name])
+
+    def pretty_hotkey(self, spec=None):
+        spec = str(self.cfg.get("pause_hotkey") or "") if spec is None else spec
+        if not spec:
+            return "none"
+        parts = spec.split("+")
+        name = parts[-1]
+        label = name.upper() if len(name) == 1 else name.replace("_", " ").title()
+        return self._mod_text(set(parts[:-1]), label)
 
     def is_hotkey(self, key):
         spec = str(self.cfg.get("pause_hotkey") or "").lower().replace(" ", "")
@@ -182,7 +213,7 @@ class Interpreter:
         alias = {"control": "ctrl", "option": "alt", "command": "cmd", "win": "cmd", "super": "cmd"}
         want = {alias.get(p, p) for p in parts[:-1]}
         have = {m for m in self.held() if m in MOD_ORDER}
-        return self.key_name(key) == parts[-1] and want == have
+        return self.key_name(key, "alt" in have) == parts[-1] and want == have
 
     def _add(self, kind, text):
         if kind == "key" and self.tokens and self.tokens[-1][0] == "key" and self.tokens[-1][1] == text:
@@ -218,7 +249,7 @@ class Interpreter:
                 mods = combo | shift
                 kind, text = "key", (self._mod_text(mods, label) if mods else label)
         else:
-            ch = self._char_of(key, bool(combo))
+            ch = self._char_of(key, bool(combo), "alt" in combo)
             if ch is None:
                 return False
             if ch == " " and not combo:
@@ -305,6 +336,9 @@ class App:
         self.settings_win = None
         self.vars = {}
         self._loading = False
+        self.recording = False
+        self.hotkey_label = None
+        self.record_button = None
 
         self.root = tk.Tk()
         self.root.title(APP)
@@ -334,7 +368,7 @@ class App:
             lambda k, *a: self.events.put(("up", k)))
         self.listener.start()
 
-        hot = str(self.cfg.get("pause_hotkey") or "").upper()
+        hot = self.interp.pretty_hotkey() if self.cfg.get("pause_hotkey") else ""
         self.say("Settings file has an error - using defaults" if err else
                  "%s ready · right-click for menu%s" % (APP, " · %s pauses" % hot if hot else ""), 5)
         if IS_MAC:
@@ -511,7 +545,14 @@ class App:
         check("show_special_keys", "Show special keys (Enter, Backspace, Tab, arrows)")
         check("show_modifier_combos", "Show shortcuts (Ctrl+C, ⌘Tab)")
         check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
-        add("Pause shortcut (e.g. f9, ctrl+shift+f9)", lambda: ttk.Entry(frm, textvariable=v["pause_hotkey"], width=18))
+        def hotkey_row():
+            f = ttk.Frame(frm)
+            self.hotkey_label = ttk.Label(f, width=14)
+            self.hotkey_label.pack(side="left", padx=(0, 8))
+            self.record_button = ttk.Button(f, text="Change…", command=self.start_recording)
+            self.record_button.pack(side="left")
+            return f
+        add("Pause shortcut", hotkey_row)
 
         btns = ttk.Frame(frm)
         btns.grid(row=row[0], column=0, columnspan=2, sticky="e", pady=(16, 0))
@@ -525,7 +566,28 @@ class App:
         self.shown_text = None
         win.lift()
 
+    def start_recording(self):
+        """Next key press (with any modifiers held) becomes the pause shortcut."""
+        self.recording = True
+        if self.record_button is not None:
+            self.record_button.configure(text="Press the shortcut… (Esc cancels)")
+
+    def finish_recording(self, key):
+        if key == Key.esc:
+            spec = None
+        else:
+            spec = self.interp.hotkey_spec(key)
+            if spec is None:
+                return                      # not a usable key; keep waiting
+        self.recording = False
+        if self.record_button is not None:
+            self.record_button.configure(text="Change…")
+        if spec and "pause_hotkey" in self.vars:
+            self.vars["pause_hotkey"].set(spec)
+
     def close_settings_window(self):
+        self.recording = False
+        self.hotkey_label = self.record_button = None
         if self.settings_win is not None:
             self.settings_win.destroy()
         self.settings_win, self.vars = None, {}
@@ -542,6 +604,8 @@ class App:
             v["font_family"].set(shown_font)
             for k in ("font_size", "margin", "clear_after_seconds", "max_characters", "pause_hotkey"):
                 v[k].set(str(c.get(k, DEFAULTS[k]) if c.get(k) is not None else ""))
+            if self.hotkey_label is not None:
+                self.hotkey_label.configure(text=self.interp.pretty_hotkey())
             for k in ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
                 v[k].set(bool(c.get(k, DEFAULTS[k])))
             for k in ("text_color", "background_color"):
@@ -605,6 +669,8 @@ class App:
         c["space_symbol"] = self.SPACE_CHOICES.get(v["space_symbol"].get(), c.get("space_symbol", " "))
         c["modifier_style"] = self.STYLE_CHOICES.get(v["modifier_style"].get(), "auto")
         c["pause_hotkey"] = v["pause_hotkey"].get().strip().lower()
+        if self.hotkey_label is not None:
+            self.hotkey_label.configure(text=self.interp.pretty_hotkey())
         save_settings(self.path, c)
         self.mtime = self._mtime()
         self.apply_style()
@@ -627,7 +693,7 @@ class App:
         if self.notice and now < self.notice_until:
             text = self.notice
         elif self.paused:
-            text = "⏸ paused"
+            text = "⏸ paused · %s resumes" % self.interp.pretty_hotkey()
         else:
             text = self.interp.render()
             if not text and self.settings_win is not None:
@@ -704,7 +770,9 @@ class App:
                 if mod:
                     (self.interp.mod_down if kind == "down" else self.interp.mod_up)(mod)
                 elif kind == "down":
-                    if self.interp.is_hotkey(key):
+                    if self.recording:
+                        self.finish_recording(key)
+                    elif self.interp.is_hotkey(key):
                         self.toggle_pause()
                     elif not self.paused and self.interp.feed(key):
                         self.last_key = time.time()
