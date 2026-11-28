@@ -3,3 +3,4 @@ build/
 dist/
 *.spec
 truekeys_settings.json
+selftest_*/

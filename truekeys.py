@@ -46,6 +46,10 @@ DEFAULTS = {
     "modifier_style": "auto",        # "auto", "words" (Ctrl+C) or "symbols" (mac-style)
     "pause_hotkey": "ctrl+alt+p",    # hides typing (passwords!); set it in the settings window
     "settings_version": 2,
+    "history_lines": 2,              # finished command lines kept above the current one (0 = off)
+    "history_seconds": 15.0,         # how long history stays after the last key
+    "auto_hide_passwords": True,     # hide typing after sudo/su/ssh... until Enter
+    "menu_bar_icon": True,           # Mac menu bar / Windows tray icon
     "key_labels": {},                # override any label, e.g. {"enter": "Enter", "backspace": "Bksp"}
 }
 
@@ -135,6 +139,9 @@ class Interpreter:
         self.mods = {}        # modifier name -> time last seen pressed
         self.tokens = []      # [kind, text, count]; kind is "char" or "key"
         self.fresh_line = False
+        self.history = []     # finished lines, oldest first
+        self.line = ""        # the real characters typed on the current line
+        self.masked = False   # True while typing is hidden (password prompt)
 
     # --- modifiers
     def mod_down(self, mod):
@@ -224,6 +231,26 @@ class Interpreter:
         while len(self.tokens) > 1 and len(self.render()) > limit:
             self.tokens.pop(0)
 
+    # --- password hiding
+    HIDE_FIRST = {"sudo", "su", "ssh", "scp", "sftp", "passwd"}
+
+    @classmethod
+    def wants_hiding(cls, line):
+        """True if this command line is likely to be followed by a password prompt."""
+        words = line.split()
+        return bool(words) and (words[0] in cls.HIDE_FIRST or "sudo" in words)
+
+    def _roll_line(self):
+        """The current line is finished: move it to history and start a new one."""
+        keep = int(self.cfg.get("history_lines", 0) or 0)
+        if keep > 0 and self.tokens:
+            self.history.append(self.render())
+            self.history = self.history[-keep:]
+        elif keep <= 0:
+            self.history = []
+        self.tokens = []
+        self.fresh_line = False
+
     # --- main entry: a non-modifier key went down. Returns True if the display changed.
     def feed(self, key):
         cfg = self.cfg
@@ -233,46 +260,80 @@ class Interpreter:
         if IS_MAC and combo == {"alt"} and not is_special:
             combo = set()                 # Option+key types a real character on a Mac
         shift = {"shift"} if "shift" in held else set()
+        name = key.name if is_special else None
+        is_enter = name == "enter" and not combo
 
-        if is_special:
-            name = key.name
-            if name == "space" and not combo:
-                kind, text = "char", str(cfg.get("space_symbol", " ")) or " "
-            else:
-                if combo and not cfg.get("show_modifier_combos", True):
-                    return False
-                if not combo and not cfg.get("show_special_keys", True):
-                    return False
-                labels = dict(KEY_LABELS)
-                labels.update(cfg.get("key_labels") or {})
-                label = labels.get(name, name.replace("_", " ").title())
-                mods = combo | shift
-                kind, text = "key", (self._mod_text(mods, label) if mods else label)
-        else:
-            ch = self._char_of(key, bool(combo), "alt" in combo)
-            if ch is None:
+        raw = None                        # the real character this key types, if any
+        if not is_special:
+            raw = self._char_of(key, bool(combo), "alt" in combo)
+            if raw is None:
                 return False
-            if ch == " " and not combo:
-                ch = str(cfg.get("space_symbol", " ")) or " "
-            if combo:
-                if not cfg.get("show_modifier_combos", True):
-                    return False
-                if cfg.get("combo_uppercase", True) and len(ch) == 1:
-                    ch = ch.upper()
-                kind, text = "key", self._mod_text(combo | shift, ch)
-            else:
-                kind, text = "char", ch   # exactly as typed: case comes from the OS
+        elif name == "space" and not combo:
+            raw = " "
 
+        # While hidden (password prompt) show nothing until Enter, Esc or a shortcut.
+        if self.masked:
+            if not (is_enter or name == "esc" or combo):
+                return True
+            self.masked = False
+            self.line = ""
+            if not combo:
+                return True
+
+        # Keep track of the real text of the line, to spot sudo/ssh on Enter.
+        finished = None
+        if combo:
+            self.line = ""
+        elif is_enter:
+            finished, self.line = self.line, ""
+        elif name == "backspace":
+            self.line = self.line[:-1]
+        elif raw is not None:
+            self.line += raw
+
+        visible = True
+        if raw is not None and not combo:
+            kind, text = "char", raw      # exactly as typed: case comes from the OS
+            if raw == " ":
+                text = str(cfg.get("space_symbol", " ")) or " "
+        elif is_special:
+            if combo and not cfg.get("show_modifier_combos", True):
+                visible = False
+            if not combo and not cfg.get("show_special_keys", True):
+                visible = False
+            labels = dict(KEY_LABELS)
+            labels.update(cfg.get("key_labels") or {})
+            label = labels.get(name, name.replace("_", " ").title())
+            mods = combo | shift
+            kind, text = "key", (self._mod_text(mods, label) if mods else label)
+        else:
+            visible = bool(cfg.get("show_modifier_combos", True))
+            ch = raw.upper() if cfg.get("combo_uppercase", True) and len(raw) == 1 else raw
+            kind, text = "key", self._mod_text(combo | shift, ch)
+
+        if visible:
+            if self.fresh_line:
+                self._roll_line()
+            self._add(kind, text)
+        if is_enter:
+            if cfg.get("clear_on_enter", True):
+                self.fresh_line = True
+            if cfg.get("auto_hide_passwords", True) and self.wants_hiding(finished or ""):
+                self.masked = True
+        return visible or is_enter
+
+    def clear_line(self):
+        """Idle timeout: the current line leaves the screen (a finished one goes to history)."""
         if self.fresh_line:
-            self.tokens = []
-            self.fresh_line = False
-        self._add(kind, text)
-        if is_special and key.name == "enter" and not combo and cfg.get("clear_on_enter", True):
-            self.fresh_line = True
-        return True
+            self._roll_line()
+        self.tokens = []
+        self.fresh_line = False
 
     def clear(self):
         self.tokens = []
+        self.history = []
+        self.line = ""
+        self.masked = False
         self.fresh_line = False
 
     def render(self):
@@ -313,6 +374,88 @@ def make_listener(on_press, on_release):
     return keyboard.Listener(on_press=on_press, on_release=on_release)
 
 
+# ------------------------------------------------------- menu bar / tray icon
+MENU_ITEMS = (("Settings…", "settings"), ("Pause", "pause"), ("Quit " + APP, "quit"))
+
+
+class MacStatusItem:
+    """An icon in the Mac menu bar with Settings / Pause / Quit."""
+
+    _target_class = None
+
+    def __init__(self, on_command):
+        from AppKit import NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength
+        from Foundation import NSObject
+        if MacStatusItem._target_class is None:
+            class TrueKeysMenuTarget(NSObject):
+                def fire_(self, sender):
+                    try:
+                        self.callback(str(sender.representedObject()))
+                    except Exception:
+                        pass
+            MacStatusItem._target_class = TrueKeysMenuTarget
+        self.target = MacStatusItem._target_class.alloc().init()
+        self.target.callback = on_command
+        self.item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+        self.menu = NSMenu.alloc().init()
+        self.entries = {}
+        for title, cmd in MENU_ITEMS:
+            mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, b"fire:", "")
+            mi.setTarget_(self.target)
+            mi.setRepresentedObject_(cmd)
+            self.menu.addItem_(mi)
+            self.entries[cmd] = mi
+        self.item.setMenu_(self.menu)
+        self.set_paused(False)
+
+    def set_paused(self, paused):
+        self.item.button().setTitle_("⏸ Keys" if paused else "⌨ Keys")
+        self.entries["pause"].setTitle_("Resume" if paused else "Pause")
+
+    def click(self, cmd):
+        """Trigger a menu entry the way a click would (used by the self-test)."""
+        self.target.fire_(self.entries[cmd])
+
+    def remove(self):
+        from AppKit import NSStatusBar
+        NSStatusBar.systemStatusBar().removeStatusItem_(self.item)
+
+
+class WinTrayIcon:
+    """An icon in the Windows notification area with Settings / Pause / Quit."""
+
+    def __init__(self, on_command):
+        import pystray
+        from PIL import Image, ImageDraw
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((2, 12, 62, 52), radius=8, fill="#1E1E1E", outline="#FFFFFF", width=3)
+        for x in (12, 26, 40):
+            d.rectangle((x, 22, x + 10, 30), fill="#FFFFFF")
+        d.rectangle((16, 38, 48, 44), fill="#FFFFFF")
+        self.paused = False
+        self.on_command = on_command
+        items = [pystray.MenuItem("Settings…", lambda *_: on_command("settings"), default=True),
+                 pystray.MenuItem(lambda *_: "Resume" if self.paused else "Pause",
+                                  lambda *_: on_command("pause")),
+                 pystray.MenuItem("Quit " + APP, lambda *_: on_command("quit"))]
+        self.icon = pystray.Icon(APP, img, APP, pystray.Menu(*items))
+        self.icon.run_detached()
+
+    def set_paused(self, paused):
+        self.paused = paused
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def click(self, cmd):
+        self.on_command(cmd)
+
+    def remove(self):
+        self.icon.stop()
+
+
 # --------------------------------------------------------------------- GUI
 class App:
     OFFSCREEN = "+-20000+-20000"
@@ -322,8 +465,10 @@ class App:
         from tkinter import font as tkfont
         self.tk, self.tkfont = tk, tkfont
 
-        self.path = settings_path()
+        self.path = os.environ.get("TRUEKEYS_SETTINGS") or settings_path()
         self.cfg, err = load_settings(self.path)
+        self.status = None
+        self.status_error = None
         self.mtime = self._mtime()
         self.interp = Interpreter(self.cfg)
         self.events = queue.Queue()
@@ -346,8 +491,8 @@ class App:
         self.root.update_idletasks()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.label = tk.Label(self.root, text="", anchor="center")
-        self.label.pack()
+        self.hist_label = tk.Label(self.root, text="", anchor="w", justify="left")
+        self.label = tk.Label(self.root, text="", anchor="w", justify="left")
         self.apply_style()
 
         self.menu = tk.Menu(self.root, tearoff=0)
@@ -356,7 +501,7 @@ class App:
         self.menu.add_command(label="Reset position", command=self.reset_position)
         self.menu.add_separator()
         self.menu.add_command(label="Quit " + APP, command=self.quit)
-        for widget in (self.root, self.label):
+        for widget in (self.root, self.label, self.hist_label):
             widget.bind("<ButtonPress-1>", self.drag_start)
             widget.bind("<B1-Motion>", self.drag_move)
             widget.bind("<ButtonRelease-1>", self.drag_end)
@@ -367,10 +512,18 @@ class App:
             lambda k, *a: self.events.put(("down", k)),
             lambda k, *a: self.events.put(("up", k)))
         self.listener.start()
+        if self.cfg.get("menu_bar_icon", True):
+            try:
+                command = lambda cmd: self.events.put(("cmd", cmd))   # noqa: E731
+                self.status = MacStatusItem(command) if IS_MAC else WinTrayIcon(command) if IS_WIN else None
+            except Exception as e:
+                self.status_error = repr(e)
 
         hot = self.interp.pretty_hotkey() if self.cfg.get("pause_hotkey") else ""
         self.say("Settings file has an error - using defaults" if err else
-                 "%s ready · right-click for menu%s" % (APP, " · %s pauses" % hot if hot else ""), 5)
+                 "%s ready · menu: right-click here%s%s" % (
+                     APP, " or the menu bar icon" if self.status and IS_MAC else
+                     " or the tray icon" if self.status else "", " · %s pauses" % hot if hot else ""), 5)
         if IS_MAC:
             self.root.after(1500, self.check_mac_permission)
             for cmd in ("tk::mac::ReopenApplication", "tk::mac::ShowPreferences"):
@@ -398,6 +551,12 @@ class App:
             font = self.tkfont.Font(family=family, size=int(c.get("font_size", 40)),
                                     weight="bold" if c.get("bold", True) else "normal")
             self.font = font     # keep a reference, or Tk discards the font
+            small = self.tkfont.Font(family=family, size=max(8, int(int(c.get("font_size", 40)) * 0.6)))
+            self.hist_font = small
+            fg, bg = c.get("text_color", "#FFFFFF"), c.get("background_color", "#1E1E1E")
+            mix = [int(0.6 * a + 0.4 * b) // 256 for a, b in zip(self.root.winfo_rgb(fg), self.root.winfo_rgb(bg))]
+            self.hist_label.configure(font=small, fg="#%02x%02x%02x" % tuple(mix), bg=bg,
+                                      padx=int(c.get("padding", 18)), pady=int(c.get("padding", 18)) // 4)
             pad = int(c.get("padding", 18))
             self.label.configure(font=font, fg=c.get("text_color", "#FFFFFF"),
                                  bg=c.get("background_color", "#1E1E1E"), padx=pad, pady=pad // 2)
@@ -438,6 +597,8 @@ class App:
 
 
     # --- settings window
+    BOOL_KEYS = ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos",
+                 "combo_uppercase", "auto_hide_passwords")
     POSITIONS = ["bottom-center", "bottom-left", "bottom-right",
                  "top-center", "top-left", "top-right", "custom"]
     SPACE_CHOICES = {"␣  (open box)": "␣", "·  (dot)": "·", "blank gap": " "}
@@ -447,6 +608,11 @@ class App:
         i = Interpreter(self.cfg)
         sample = "Hello" + str(self.cfg.get("space_symbol", " ")) + "World"
         return sample + " " + i._mod_text({"ctrl"}, "C" if self.cfg.get("combo_uppercase", True) else "c")
+
+    def preview_history(self):
+        n = int(self.cfg.get("history_lines", 0) or 0)
+        sp = str(self.cfg.get("space_symbol", " "))
+        return "\n".join(["cd%s/var/log \u23ce" % sp, "ls%s-La \u23ce" % sp][-n:]) if n > 0 else ""
 
     def open_settings_window(self, *_):
         tk = self.tk
@@ -500,7 +666,6 @@ class App:
 
         v["font_family"] = tk.StringVar()
         v["font_size"] = tk.StringVar()
-        v["bold"] = tk.BooleanVar()
         v["text_color"] = tk.StringVar()
         v["background_color"] = tk.StringVar()
         v["opacity"] = tk.DoubleVar()
@@ -511,7 +676,9 @@ class App:
         v["space_symbol"] = tk.StringVar()
         v["modifier_style"] = tk.StringVar()
         v["pause_hotkey"] = tk.StringVar()
-        for k in ("clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
+        v["history_lines"] = tk.StringVar()
+        v["history_seconds"] = tk.StringVar()
+        for k in self.BOOL_KEYS:
             v[k] = tk.BooleanVar()
 
         heading("Appearance")
@@ -541,7 +708,12 @@ class App:
             frm, textvariable=v["space_symbol"], values=list(self.SPACE_CHOICES), state="readonly", width=16))
         add("Shortcut style", lambda: ttk.Combobox(
             frm, textvariable=v["modifier_style"], values=list(self.STYLE_CHOICES), state="readonly", width=16))
+        add("Earlier lines kept on screen (0 = off)", lambda: ttk.Spinbox(
+            frm, textvariable=v["history_lines"], from_=0, to=5, width=6))
+        add("Keep earlier lines for (seconds)", lambda: ttk.Spinbox(
+            frm, textvariable=v["history_seconds"], from_=1, to=600, increment=5, width=6))
         check("clear_on_enter", "Start a fresh line after Enter")
+        check("auto_hide_passwords", "Hide typing after sudo, su, ssh, passwd (until Enter)")
         check("show_special_keys", "Show special keys (Enter, Backspace, Tab, arrows)")
         check("show_modifier_combos", "Show shortcuts (Ctrl+C, ⌘Tab)")
         check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
@@ -602,11 +774,12 @@ class App:
         try:
             shown_font = c.get("font_family") or ("Menlo" if IS_MAC else "Consolas" if IS_WIN else "DejaVu Sans Mono")
             v["font_family"].set(shown_font)
-            for k in ("font_size", "margin", "clear_after_seconds", "max_characters", "pause_hotkey"):
+            for k in ("font_size", "margin", "clear_after_seconds", "max_characters", "pause_hotkey",
+                      "history_lines", "history_seconds"):
                 v[k].set(str(c.get(k, DEFAULTS[k]) if c.get(k) is not None else ""))
             if self.hotkey_label is not None:
                 self.hotkey_label.configure(text=self.interp.pretty_hotkey())
-            for k in ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
+            for k in self.BOOL_KEYS:
                 v[k].set(bool(c.get(k, DEFAULTS[k])))
             for k in ("text_color", "background_color"):
                 v[k].set(str(c.get(k, DEFAULTS[k])))
@@ -644,13 +817,15 @@ class App:
         number("margin", int, 0, 5000)
         number("max_characters", int, 5, 500)
         number("clear_after_seconds", float, 0, 3600)
+        number("history_lines", int, 0, 5)
+        number("history_seconds", float, 1, 3600)
         try:
             c["opacity"] = round(min(1.0, max(0.2, float(v["opacity"].get()))), 2)
         except Exception:
             pass
         if v["font_family"].get().strip():
             c["font_family"] = v["font_family"].get().strip()
-        for k in ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos", "combo_uppercase"):
+        for k in self.BOOL_KEYS:
             try:
                 c[k] = bool(v[k].get())
             except Exception:
@@ -690,21 +865,33 @@ class App:
 
     def refresh(self):
         now = time.time()
+        hist = ""
         if self.notice and now < self.notice_until:
             text = self.notice
         elif self.paused:
             text = "⏸ paused · %s resumes" % self.interp.pretty_hotkey()
         else:
             text = self.interp.render()
-            if not text and self.settings_win is not None:
-                text = self.preview_text()
-        if text == self.shown_text or self.dragging:
+            hist = "\n".join(self.interp.history)
+            if self.interp.masked:
+                text = (text + "  " if text else "") + "[hidden until Enter]"
+            if not text and not hist and self.settings_win is not None:
+                text, hist = self.preview_text(), self.preview_history()
+        state = (text, hist)
+        if state == self.shown_text or self.dragging:
             return
-        self.shown_text = text
-        if not text:
+        self.shown_text = state
+        if not text and not hist:
             self.root.geometry(self.OFFSCREEN)   # hidden: nothing to click on by accident
             return
-        self.label.configure(text=text)
+        self.hist_label.pack_forget()
+        self.label.pack_forget()
+        if hist:
+            self.hist_label.configure(text=hist)
+            self.hist_label.pack(fill="x")
+        if text:
+            self.label.configure(text=text)
+            self.label.pack(fill="x")
         self.root.update_idletasks()
         w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -752,6 +939,21 @@ class App:
         self.interp.clear()
         self.notice = ""
         self.shown_text = None
+        if self.status is not None:
+            try:
+                self.status.set_paused(self.paused)
+            except Exception:
+                pass
+
+    def run_command(self, cmd):
+        if cmd == "settings":
+            self.open_settings_window()
+        elif cmd == "pause":
+            self.toggle_pause()
+        elif cmd == "quit":
+            self.quit()
+            return True
+        return False
 
     def check_mac_permission(self):
         # IS_TRUSTED only reflects the old Accessibility grant; on newer macOS
@@ -764,6 +966,10 @@ class App:
         try:
             while True:
                 kind, key = self.events.get_nowait()
+                if kind == "cmd":
+                    if self.run_command(key):
+                        return
+                    continue
                 if key is None:
                     continue
                 mod = MODIFIER_KEYS.get(key)
@@ -782,7 +988,9 @@ class App:
         now = time.time()
         idle = float(self.cfg.get("clear_after_seconds", 3) or 0)
         if idle > 0 and self.interp.tokens and now - self.last_key > idle:
-            self.interp.clear()
+            self.interp.clear_line()
+        if self.interp.history and now - self.last_key > float(self.cfg.get("history_seconds", 15) or 15):
+            self.interp.history = []
         if self.notice and now >= self.notice_until:
             self.notice = ""
             self.shown_text = None
@@ -793,15 +1001,118 @@ class App:
         self.root.after(20, self.tick)
 
     def quit(self, *_):
-        try:
-            self.listener.stop()
-        except Exception:
-            pass
+        for stop in (self.listener.stop, getattr(self.status, "remove", None)):
+            try:
+                if stop:
+                    stop()
+            except Exception:
+                pass
         self.root.destroy()
 
     def run(self):
         self.root.mainloop()
 
 
+def selftest(out_dir):
+    """Drive the real app with made-up key presses and report what happened.
+    Used by the build so every release is exercised on a real Mac and Windows machine."""
+    from pynput.keyboard import KeyCode
+    os.makedirs(out_dir, exist_ok=True)
+    os.environ["TRUEKEYS_SETTINGS"] = os.path.join(out_dir, "selftest_settings.json")
+    if os.path.exists(os.environ["TRUEKEYS_SETTINGS"]):
+        os.remove(os.environ["TRUEKEYS_SETTINGS"])
+    log, failures = [], []
+
+    def note(name, ok, detail=""):
+        log.append("%s %s %s" % ("PASS" if ok else "FAIL", name, detail))
+        if not ok:
+            failures.append(name)
+
+    def finish():
+        with open(os.path.join(out_dir, "selftest.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(log + ["SELFTEST " + ("FAILED: " + ", ".join(failures) if failures else "OK")]) + "\n")
+
+    def shot(name):
+        path = os.path.join(out_dir, name + ".png")
+        try:
+            app.root.update()
+            if IS_MAC:
+                subprocess.run(["screencapture", "-x", path], timeout=20)
+            elif IS_WIN:
+                from PIL import ImageGrab
+                ImageGrab.grab().save(path)
+        except Exception as e:
+            log.append("NOTE screenshot %s failed: %r" % (name, e))
+
+    try:
+        app = App()
+    except Exception:
+        import traceback
+        log.append(traceback.format_exc())
+        failures.append("startup")
+        finish()
+        return 1
+    put = app.events.put
+
+    def typed(text):
+        for ch in text:
+            put(("down", Key.space if ch == " " else Key.enter if ch == "\n" else KeyCode.from_char(ch)))
+
+    steps = []
+
+    def step(ms, fn):
+        steps.append((ms, fn))
+
+    sp = DEFAULTS["space_symbol"]
+    step(300, lambda: note("tk", True, "Tk %s, Python %s" % (app.root.tk.eval("info patchlevel"), sys.version.split()[0])))
+    step(10, lambda: note("status icon", app.status is not None or not (IS_MAC or IS_WIN), app.status_error or ""))
+    step(10, lambda: typed("ls -La"))
+    step(300, lambda: note("true case", app.interp.render() == "ls%s-La" % sp, repr(app.interp.render())))
+    step(10, lambda: note("overlay on screen", app.root.winfo_x() > -1000, app.root.geometry()))
+    step(10, lambda: typed("\nPing Host\n"))
+    step(300, lambda: note("history", app.interp.history == ["ls%s-La \u23ce" % sp], repr(app.interp.history)))
+    step(300, lambda: shot("1_overlay"))
+    step(10, lambda: typed("sudo dnf update\nSecret"))
+    step(300, lambda: note("password hidden", app.interp.masked and "Secret" not in repr(app.shown_text), repr(app.shown_text)))
+    step(10, lambda: typed("\nok"))
+    step(300, lambda: note("unhidden after Enter", not app.interp.masked and app.interp.render() == "ok", repr(app.interp.render())))
+    step(10, lambda: put(("cmd", "settings")))
+    step(600, lambda: note("settings window", app.settings_win is not None))
+    step(10, lambda: app.vars["font_size"].set("28"))
+    step(10, lambda: app.vars["text_color"].set("#FFD400"))
+    step(300, lambda: note("settings apply", app.cfg["font_size"] == 28 and app.cfg["text_color"] == "#FFD400"))
+    step(10, app.interp.clear)
+    step(600, lambda: note("preview shown", bool(app.shown_text and app.shown_text[0].startswith("Hello")), repr(app.shown_text)))
+    step(600, lambda: shot("2_settings"))
+    step(10, app.close_settings_window)
+    if IS_MAC or IS_WIN:
+        step(10, lambda: app.status and app.status.click("pause"))
+        step(400, lambda: note("menu pause", app.paused or app.status is None))
+        step(400, lambda: shot("3_paused"))
+        step(10, lambda: app.status and app.status.click("pause"))
+        step(400, lambda: note("menu resume", not app.paused))
+    step(10, lambda: put(("cmd", "quit")))
+
+    def run(i=0):
+        if i < len(steps):
+            ms, fn = steps[i]
+
+            def go():
+                try:
+                    fn()
+                except Exception as e:
+                    note("step %d" % i, False, repr(e))
+                run(i + 1)
+            app.root.after(ms, go)
+    run()
+    app.root.after(60000, lambda: (note("timeout", False), app.quit()))
+    app.run()
+    finish()
+    return 1 if failures else 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        i = sys.argv.index("--selftest")
+        sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else "selftest_out"))
     App().run()

@@ -13,9 +13,14 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Install python.org Python 3.15 (same Python and Tk as tested on the Mac)
+
+      # ---- Mac: python.org Python 3.15 (same Python and Tk as tested on the Mac)
+      - name: Install Python 3.15 (Mac)
         if: runner.os == 'macOS'
         run: |
           for V in $(curl -s https://www.python.org/ftp/python/ | grep -o '3\.15\.[0-9]*' | sort -t. -k3 -n -u -r); do
@@ -23,29 +28,61 @@ jobs:
           done
           sudo installer -pkg python.pkg -target /
           PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3.15
-          $PY -c "import sys, tkinter; print(sys.version); print('Tk', tkinter.Tcl().eval('info patchlevel'))"
           $PY -m pip install pynput pyinstaller
           echo "PY=$PY" >> "$GITHUB_ENV"
+          echo "APP=dist/TrueKeys.app/Contents/MacOS/TrueKeys" >> "$GITHUB_ENV"
+
+      # ---- Windows
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.15"
+      - name: Install packages (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          pip install pynput pystray pillow pyinstaller
+          echo "PY=python" >> "$GITHUB_ENV"
+          echo "APP=dist/TrueKeys.exe" >> "$GITHUB_ENV"
+
+      - name: Self-test from source
+        timeout-minutes: 3
+        run: |
+          $PY truekeys.py --selftest "$PWD/selftest_source" || true
+          cat selftest_source/selftest.txt
+          grep -q "SELFTEST OK" selftest_source/selftest.txt
+
       - name: Build Mac app (Apple Silicon)
         if: runner.os == 'macOS'
         run: |
           $PY -m PyInstaller --windowed --name TrueKeys \
             --osx-bundle-identifier io.github.mqaissaunee-bcc.truekeys \
             --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin \
+            --hidden-import AppKit --hidden-import Foundation \
             truekeys.py
-          ditto -c -k --keepParent dist/TrueKeys.app TrueKeys-mac.zip
-      - uses: actions/setup-python@v5
-        if: runner.os == 'Windows'
-        with:
-          python-version: "3.15"
-      - if: runner.os == 'Windows'
-        run: pip install pynput pyinstaller
       - name: Build Windows app
         if: runner.os == 'Windows'
         run: >
           pyinstaller --onefile --windowed --name TrueKeys
           --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32
+          --hidden-import pystray._win32
           truekeys.py
+
+      - name: Self-test the built app
+        timeout-minutes: 3
+        run: |
+          "$APP" --selftest "$PWD/selftest_app" || true
+          cat selftest_app/selftest.txt
+          grep -q "SELFTEST OK" selftest_app/selftest.txt
+
+      - name: Package Mac app
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/TrueKeys.app TrueKeys-mac.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-${{ runner.os }}
+          path: selftest_*/
       - uses: actions/upload-artifact@v4
         with:
           name: TrueKeys-${{ runner.os }}

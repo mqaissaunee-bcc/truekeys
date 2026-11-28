@@ -54,4 +54,22 @@ i = new(); i.mod_down("alt"); i.feed(KeyCode(vk=35, char="\u03c0")); assert i.re
 t.IS_MAC = False
 
 i = new(); i.mod_down("altgr"); i.mod_down("ctrl"); i.feed(K("@")); assert i.render() == "@"
+# history lines and password hiding
+def typ(i, text):
+    for ch in text:
+        i.feed(Key.enter if ch == "\n" else Key.space if ch == " " else K(ch))
+i = new(space_symbol=" ")
+typ(i, "cd /tmp\nls\npwd\nx")
+assert i.history == ["ls \u23ce", "pwd \u23ce"] and i.render() == "x", (i.history, i.render())
+i = new(space_symbol=" "); typ(i, "ls\n"); i.clear_line()
+assert i.history == ["ls \u23ce"] and i.render() == ""
+i = new(history_lines=0); typ(i, "ls\nx"); assert i.history == [] and i.render() == "x"
+i = new(space_symbol=" "); typ(i, "sudx"); i.feed(Key.backspace); typ(i, "o reboot\nhunter2")
+assert i.masked and "hunter2" not in i.render() + "".join(i.history)
+typ(i, "\nls"); assert not i.masked and i.render() == "ls", i.render()
+i = new(); typ(i, "echo sudo\n"); assert i.masked
+i.mod_down("ctrl"); i.feed(K("c")); i.mods.clear(); assert not i.masked
+i = new(); typ(i, "ls sudoers\nabc"); assert not i.masked and i.render() == "abc"
+i = new(auto_hide_passwords=False); typ(i, "sudo ls\nabc"); assert not i.masked and i.render() == "abc"
+i = new(show_special_keys=False); typ(i, "ssh host\npw"); assert i.masked
 print("all logic tests passed")
