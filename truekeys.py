@@ -933,7 +933,7 @@ class App:
         if self.notice and now < self.notice_until:
             text = self.notice
         elif self.paused:
-            text = "⏸ paused · %s resumes" % self.interp.pretty_hotkey()
+            text = ""                # nothing on screen while paused; the menu bar icon shows it
         else:
             text = self.interp.render()
             hist = "\n".join(self.interp.history)
@@ -1014,8 +1014,11 @@ class App:
     def toggle_pause(self):
         self.paused = not self.paused
         self.interp.clear()
-        self.notice = ""
         self.shown_text = None
+        if self.paused:              # a short confirmation, then the overlay gets out of the way
+            self.say("⏸ paused · %s resumes" % self.interp.pretty_hotkey(), 2.5)
+        else:
+            self.say("▶ showing keys again", 1.5)
         if self.status is not None:
             try:
                 self.status.set_paused(self.paused)
@@ -1207,6 +1210,7 @@ def selftest(out_dir):
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu pause", app.paused or app.status is None))
         step(400, lambda: shot("4_paused"))
+        step(2600, lambda: note("pause message goes away", app.paused and not app.visible, repr(app.shown_text)))
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu resume", not app.paused))
     def low_custom():

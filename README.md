@@ -30,7 +30,8 @@ and the Keys menu has a **Keyboard permission…** shortcut to that settings pag
 - Optional: Settings can keep the last few finished command lines above the
   current one (off by default).
 - **Ctrl+Option+P** (Ctrl+Alt+P on Windows) pauses and resumes. Pause before typing a
-  password. You can record a different shortcut in Settings.
+  password. A short message confirms it, then the overlay stays hidden; the menu
+  bar icon shows ⏸ while paused. You can record a different shortcut in Settings.
 - After a command starting with `sudo`, `su`, `ssh`, `scp`, `sftp` or `passwd`, typing
   is hidden until the next Enter. This is a best-effort guess, not a guarantee:
   pause by hand for anything else sensitive.
