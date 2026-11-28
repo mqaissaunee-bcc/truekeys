@@ -47,8 +47,8 @@ DEFAULTS = {
     "combo_uppercase": True,         # Ctrl+C (true) or Ctrl+c (false)
     "modifier_style": "auto",        # "auto", "words" (Ctrl+C) or "symbols" (mac-style)
     "pause_hotkey": "ctrl+alt+p",    # hides typing (passwords!); set it in the settings window
-    "settings_version": 2,
-    "history_lines": 2,              # finished command lines kept above the current one (0 = off)
+    "settings_version": 3,
+    "history_lines": 0,              # finished command lines kept above the current one (0 = off)
     "history_seconds": 15.0,         # how long history stays after the last key
     "auto_hide_passwords": True,     # hide typing after sudo/su/ssh... until Enter
     "menu_bar_icon": True,           # Mac menu bar / Windows tray icon
@@ -116,7 +116,9 @@ def load_settings(path):
         if int(data.get("settings_version", 1) or 1) < 2:
             if cfg.get("pause_hotkey") == "f9":      # old default; F-keys are media keys on a Mac
                 cfg["pause_hotkey"] = DEFAULTS["pause_hotkey"]
-            cfg["settings_version"] = 2
+        if int(data.get("settings_version", 1) or 1) < 3:
+            cfg["history_lines"] = 0                 # history is now off unless switched on
+        cfg["settings_version"] = DEFAULTS["settings_version"]
         return cfg, None
     except Exception as e:  # bad JSON: keep running on defaults
         return cfg, str(e)
@@ -1163,6 +1165,7 @@ def selftest(out_dir):
         steps.append((ms, fn))
 
     sp = DEFAULTS["space_symbol"]
+    step(10, lambda: app.cfg.update(history_lines=2))
     step(300, lambda: note("tk", True, "Tk %s, Python %s" % (app.root.tk.eval("info patchlevel"), sys.version.split()[0])))
     step(10, lambda: note("status icon", app.status is not None or not (IS_MAC or IS_WIN), app.status_error or ""))
     if IS_MAC:
