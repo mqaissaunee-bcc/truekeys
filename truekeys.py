@@ -52,6 +52,7 @@ DEFAULTS = {
     "history_seconds": 15.0,         # how long history stays after the last key
     "auto_hide_passwords": True,     # hide typing after sudo/su/ssh... until Enter
     "menu_bar_icon": True,           # Mac menu bar / Windows tray icon
+    "theme": "Dark",                 # one of THEMES below, or "Custom"
     "key_labels": {},                # override any label, e.g. {"enter": "Enter", "backspace": "Bksp"}
 }
 
@@ -73,6 +74,57 @@ MAC_VK = {0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g", 6: "z", 7: "x", 8: "c"
           11: "b", 12: "q", 13: "w", 14: "e", 15: "r", 16: "y", 17: "t", 31: "o", 32: "u",
           34: "i", 35: "p", 37: "l", 38: "j", 40: "k", 45: "n", 46: "m",
           18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0"}
+
+# ------------------------------------------------------------------ themes
+# Each theme sets text colour, background, opacity and weight. All of them rely on a
+# strong light/dark difference rather than on hue, so they stay readable with any form
+# of colour-vision deficiency, and all exceed the WCAG "enhanced" 7:1 contrast ratio.
+THEMES = [
+    {"name": "Dark", "text_color": "#FFFFFF", "background_color": "#1E1E1E", "opacity": 0.88, "bold": True,
+     "why": "The usual look for demos: light text on a dark bar stands out over any window."},
+    {"name": "Light", "text_color": "#111111", "background_color": "#FFFFFF", "opacity": 0.95, "bold": True,
+     "why": "Best for bright rooms and projectors. Reading studies consistently find dark text on a "
+            "light background slightly more legible."},
+    {"name": "Soft dark", "text_color": "#E6E6E6", "background_color": "#2B2B2B", "opacity": 0.92, "bold": True,
+     "why": "Avoids pure white on pure black, which can look fuzzy to viewers with astigmatism."},
+    {"name": "Paper", "text_color": "#1A1A1A", "background_color": "#FFF8E7", "opacity": 0.95, "bold": True,
+     "why": "Dark text on warm off-white: the legibility of a light theme with less glare."},
+    {"name": "High contrast", "text_color": "#FFFF00", "background_color": "#000000", "opacity": 1.0, "bold": True,
+     "why": "Maximum contrast and a solid background, for low vision or a washed-out projector."},
+    {"name": "Amber", "text_color": "#E69F00", "background_color": "#000000", "opacity": 0.95, "bold": True,
+     "why": "Orange from the Okabe-Ito colour-blind-safe palette on black; easy to tell apart "
+            "from white terminal text."},
+]
+THEME_NAMES = [t["name"] for t in THEMES]
+
+
+def _luminance(color):
+    """WCAG relative luminance of a "#RRGGBB" colour."""
+    c = color.lstrip("#")
+    out = []
+    for i in (0, 2, 4):
+        v = int(c[i:i + 2], 16) / 255
+        out.append(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+
+
+def contrast_ratio(fg, bg):
+    """WCAG contrast ratio between two "#RRGGBB" colours (1.0 to 21.0); None if not hex."""
+    try:
+        a, b = sorted((_luminance(fg), _luminance(bg)), reverse=True)
+        return (a + 0.05) / (b + 0.05)
+    except (ValueError, IndexError, AttributeError):
+        return None
+
+
+def matching_theme(cfg):
+    """Name of the theme whose colours the settings currently use, else "Custom"."""
+    fg, bg = str(cfg.get("text_color", "")).upper(), str(cfg.get("background_color", "")).upper()
+    for t in THEMES:
+        if (t["text_color"], t["background_color"]) == (fg, bg):
+            return t["name"]
+    return "Custom"
+
 
 MODIFIER_KEYS = {}
 for _name, _mod in (("ctrl", "ctrl"), ("ctrl_l", "ctrl"), ("ctrl_r", "ctrl"),
@@ -119,6 +171,8 @@ def load_settings(path):
         if int(data.get("settings_version", 1) or 1) < 3:
             cfg["history_lines"] = 0                 # history is now off unless switched on
         cfg["settings_version"] = DEFAULTS["settings_version"]
+        if "theme" not in data:
+            cfg["theme"] = matching_theme(cfg)
         return cfg, None
     except Exception as e:  # bad JSON: keep running on defaults
         return cfg, str(e)
@@ -422,8 +476,23 @@ class MacStatusItem:
             mi.setRepresentedObject_(cmd)
             self.menu.addItem_(mi)
             self.entries[cmd] = mi
+            if cmd == "pause":                       # Theme submenu sits under Pause
+                parent = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Theme", None, "")
+                sub = NSMenu.alloc().init()
+                for name in THEME_NAMES:
+                    ti = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(name, b"fire:", "")
+                    ti.setTarget_(self.target)
+                    ti.setRepresentedObject_("theme:" + name)
+                    sub.addItem_(ti)
+                    self.entries["theme:" + name] = ti
+                parent.setSubmenu_(sub)
+                self.menu.addItem_(parent)
         self.item.setMenu_(self.menu)
         self.set_paused(False)
+
+    def set_theme(self, current):
+        for name in THEME_NAMES:
+            self.entries["theme:" + name].setState_(1 if name == current else 0)
 
     def set_paused(self, paused):
         self.item.button().setTitle_("⏸ Keys" if paused else "⌨ Keys")
@@ -451,16 +520,29 @@ class WinTrayIcon:
             d.rectangle((x, 22, x + 10, 30), fill="#FFFFFF")
         d.rectangle((16, 38, 48, 44), fill="#FFFFFF")
         self.paused = False
+        self.theme = None
         self.on_command = on_command
+
+        def theme_item(name):
+            return pystray.MenuItem(name, lambda *_: on_command("theme:" + name),
+                                    checked=lambda _item: self.theme == name, radio=True)
         items = [pystray.MenuItem("Settings…", lambda *_: on_command("settings"), default=True),
                  pystray.MenuItem(lambda *_: "Resume" if self.paused else "Pause",
                                   lambda *_: on_command("pause")),
+                 pystray.MenuItem("Theme", pystray.Menu(*[theme_item(n) for n in THEME_NAMES])),
                  pystray.MenuItem("Quit " + APP, lambda *_: on_command("quit"))]
         self.icon = pystray.Icon(APP, img, APP, pystray.Menu(*items))
         self.icon.run_detached()
 
     def set_paused(self, paused):
         self.paused = paused
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def set_theme(self, current):
+        self.theme = current
         try:
             self.icon.update_menu()
         except Exception:
@@ -501,6 +583,7 @@ class App:
         self.recording = False
         self.hotkey_label = None
         self.record_button = None
+        self.theme_note = None
 
         self.root = tk.Tk()
         self.root.title(APP)
@@ -518,6 +601,12 @@ class App:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Pause / resume", command=self.toggle_pause)
         self.menu.add_command(label="Settings\u2026", command=self.open_settings_window)
+        self.theme_var = tk.StringVar(value=self.cfg.get("theme", "Custom"))
+        theme_menu = tk.Menu(self.menu, tearoff=0)
+        for name in THEME_NAMES:
+            theme_menu.add_radiobutton(label=name, value=name, variable=self.theme_var,
+                                       command=lambda n=name: self.apply_theme(n))
+        self.menu.add_cascade(label="Theme", menu=theme_menu)
         self.menu.add_command(label="Reset position", command=self.reset_position)
         self.menu.add_separator()
         self.menu.add_command(label="Quit " + APP, command=self.quit)
@@ -538,6 +627,7 @@ class App:
                 self.status = MacStatusItem(command) if IS_MAC else WinTrayIcon(command) if IS_WIN else None
             except Exception as e:
                 self.status_error = repr(e)
+        self.theme_changed()
 
         hot = self.interp.pretty_hotkey() if self.cfg.get("pause_hotkey") else ""
         self.say("Settings file has an error - using defaults" if err else
@@ -611,6 +701,7 @@ class App:
             self.interp.cfg = self.cfg
             self.apply_style()
             self.sync_vars()
+            self.theme_changed()
             if err:
                 self.say("Settings file has an error: " + err[:60], 4)
 
@@ -705,6 +796,7 @@ class App:
                 row=row[0], column=0, columnspan=2, sticky="w", pady=2)
             row[0] += 1
 
+        v["theme"] = tk.StringVar()
         v["font_family"] = tk.StringVar()
         v["font_size"] = tk.StringVar()
         v["text_color"] = tk.StringVar()
@@ -731,6 +823,11 @@ class App:
             return f
 
         heading("Appearance")
+        add("Theme", lambda: ttk.Combobox(frm, textvariable=v["theme"], values=THEME_NAMES + ["Custom"],
+                                          state="readonly", width=16))
+        self.theme_note = ttk.Label(frm, foreground="gray", wraplength=330, justify="left")
+        self.theme_note.grid(row=row[0], column=0, columnspan=2, sticky="w", pady=(0, 6))
+        row[0] += 1
         families = sorted({f for f in self.tkfont.families() if not f.startswith("@")}, key=str.lower)
         add("Font", lambda: ttk.Combobox(frm, textvariable=v["font_family"], values=families, width=26))
         add("Size", lambda: ttk.Spinbox(frm, textvariable=v["font_size"], from_=10, to=200, width=6))
@@ -823,7 +920,7 @@ class App:
 
     def close_settings_window(self):
         self.recording = False
-        self.hotkey_label = self.record_button = None
+        self.hotkey_label = self.record_button = self.theme_note = None
         if self.settings_win is not None:
             self.settings_win.destroy()
         self.settings_win, self.vars = None, {}
@@ -836,6 +933,8 @@ class App:
             return
         self._loading = True
         try:
+            v["theme"].set(c.get("theme") if c.get("theme") in THEME_NAMES else "Custom")
+            self.update_theme_note()
             shown_font = c.get("font_family") or ("Menlo" if IS_MAC else "Consolas" if IS_WIN else "DejaVu Sans Mono")
             v["font_family"].set(shown_font)
             for k in ("font_size", "margin", "clear_after_seconds", "max_characters", "pause_hotkey",
@@ -869,6 +968,10 @@ class App:
         if self._loading or not self.vars:
             return
         v, c = self.vars, self.cfg
+        picked = v["theme"].get()
+        if picked in THEME_NAMES and picked != c.get("theme"):
+            self.apply_theme(picked)                 # choosing a theme sets the colours below
+            return
 
         def number(key, cast, low, high):
             try:
@@ -907,12 +1010,53 @@ class App:
             c["position"] = pos
         c["space_symbol"] = self.SPACE_CHOICES.get(v["space_symbol"].get(), c.get("space_symbol", " "))
         c["modifier_style"] = self.STYLE_CHOICES.get(v["modifier_style"].get(), "auto")
+        c["theme"] = matching_theme(c)               # hand-picked colours show as "Custom"
+        if v["theme"].get() != c["theme"]:
+            self._loading = True
+            v["theme"].set(c["theme"])
+            self._loading = False
+        self.theme_changed()
         c["pause_hotkey"] = v["pause_hotkey"].get().strip().lower()
         if self.hotkey_label is not None:
             self.hotkey_label.configure(text=self.interp.pretty_hotkey())
         save_settings(self.path, c)
         self.mtime = self._mtime()
         self.apply_style()
+
+    def apply_theme(self, name):
+        theme = next((t for t in THEMES if t["name"] == name), None)
+        if theme is None:
+            return
+        self.cfg.update({k: theme[k] for k in ("text_color", "background_color", "opacity", "bold")})
+        self.cfg["theme"] = name
+        save_settings(self.path, self.cfg)
+        self.mtime = self._mtime()
+        self.sync_vars()
+        self.apply_style()
+        self.theme_changed()
+        if self.settings_win is None:                # show what it looks like for a moment
+            self.say("Theme: " + name, 1.5)
+
+    def theme_changed(self):
+        """Keep the menus' check marks and the note in Settings in step with the theme."""
+        current = self.cfg.get("theme", "Custom")
+        try:
+            self.theme_var.set(current)
+            if self.status is not None:
+                self.status.set_theme(current)
+        except Exception:
+            pass
+        self.update_theme_note()
+
+    def update_theme_note(self):
+        if self.theme_note is None:
+            return
+        c = self.cfg
+        theme = next((t for t in THEMES if t["name"] == c.get("theme")), None)
+        ratio = contrast_ratio(str(c.get("text_color", "")), str(c.get("background_color", "")))
+        level = "" if ratio is None else "Contrast %.1f:1 (%s). " % (
+            ratio, "excellent" if ratio >= 7 else "adequate for large text" if ratio >= 4.5 else "too low")
+        self.theme_note.configure(text=level + (theme["why"] if theme else "Your own colours."))
 
     def reset_defaults(self):
         self.cfg = dict(DEFAULTS)
@@ -921,6 +1065,7 @@ class App:
         self.mtime = self._mtime()
         self.sync_vars()
         self.apply_style()
+        self.theme_changed()
 
     # --- display
     def say(self, text, seconds):
@@ -1030,6 +1175,8 @@ class App:
             self.open_settings_window()
         elif cmd == "pause":
             self.toggle_pause()
+        elif cmd.startswith("theme:"):
+            self.apply_theme(cmd[6:])
         elif cmd == "permission":
             try:
                 subprocess.Popen(["open", INPUT_PANE])
@@ -1213,6 +1360,26 @@ def selftest(out_dir):
         step(2600, lambda: note("pause message goes away", app.paused and not app.visible, repr(app.shown_text)))
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu resume", not app.paused))
+    def try_theme(name):
+        theme = next(t for t in THEMES if t["name"] == name)
+        slug = name.lower().replace(" ", "_")
+
+        def switch():
+            if app.status is not None:
+                app.status.click("theme:" + name)
+            else:
+                put(("cmd", "theme:" + name))
+        step(10, app.interp.clear)
+        step(100, switch)
+        step(400, lambda: note("theme " + name, app.cfg["theme"] == name
+                               and app.cfg["text_color"] == theme["text_color"]
+                               and app.label.cget("fg").upper() == theme["text_color"],
+                               "contrast %.1f:1" % contrast_ratio(theme["text_color"], theme["background_color"])))
+        step(10, lambda: typed("ssh Lab-PC -p 2222"))
+        step(400, lambda: shot("theme_" + slug))
+    for _name in THEME_NAMES:
+        try_theme(_name)
+
     def low_custom():
         sh = app.root.winfo_screenheight()
         app.cfg.update(position="custom", custom_x=app.root.winfo_screenwidth() // 2,

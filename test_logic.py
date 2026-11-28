@@ -72,4 +72,12 @@ i.mod_down("ctrl"); i.feed(K("c")); i.mods.clear(); assert not i.masked
 i = new(); typ(i, "ls sudoers\nabc"); assert not i.masked and i.render() == "abc"
 i = new(auto_hide_passwords=False); typ(i, "sudo ls\nabc"); assert not i.masked and i.render() == "abc"
 i = new(show_special_keys=False); typ(i, "ssh host\npw"); assert i.masked
+# themes: every one must clear the WCAG enhanced (AAA) contrast ratio of 7:1
+assert abs(t.contrast_ratio("#000000", "#FFFFFF") - 21.0) < 0.01
+for th in t.THEMES:
+    r = t.contrast_ratio(th["text_color"], th["background_color"])
+    assert r >= 7, (th["name"], r)
+    print("  %-14s %5.1f:1" % (th["name"], r))
+assert t.matching_theme(dict(t.DEFAULTS)) == "Dark"
+assert t.matching_theme({"text_color": "#123456", "background_color": "#000000"}) == "Custom"
 print("all logic tests passed")

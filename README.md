@@ -43,6 +43,40 @@ Settings cover font, size, colors, opacity, position, how long keys and earlier
 lines stay on screen, how spaces and shortcuts are shown, and the pause shortcut.
 Changes apply as you make them.
 
+## Themes
+
+Pick a theme in Settings, from the Keys menu (Theme), or by right-clicking the
+overlay. Choosing your own colors switches the theme to "Custom", and Settings
+shows the contrast ratio of whatever you pick.
+
+| Theme | Text on background | Contrast | Use it for |
+|---|---|---|---|
+| Dark | white on near-black | 16.7:1 | General demos; stands out over any window |
+| Light | near-black on white | 18.9:1 | Bright rooms and projectors |
+| Soft dark | light gray on dark gray | 11.3:1 | Dim rooms; gentler than pure white on black |
+| Paper | near-black on warm off-white | 16.4:1 | A light theme with less glare |
+| High contrast | yellow on black, solid | 19.6:1 | Low vision; washed-out projectors |
+| Amber | orange on black | 9.3:1 | Telling the overlay apart from white terminal text |
+
+What the choices rest on:
+
+- **Contrast.** Every theme exceeds 7:1, the WCAG "enhanced" (AAA) ratio, which W3C
+  chose to compensate for vision of roughly 20/80. The app's tests fail if a theme
+  drops below it. See [W3C: Understanding Contrast](https://www.w3.org/WAI/WCAG21/Understanding/contrast-enhanced).
+- **Light themes.** Proofreading and acuity experiments repeatedly find dark text on
+  a light background a little more legible, for younger and older readers, most
+  likely because the brighter screen narrows the pupil
+  ([Piepenbrock, Mayr and Buchner](https://docserv.uni-duesseldorf.de/servlets/DerivateServlet/Derivate-31413)).
+  A later glance-reading study found the gap small across lighting conditions
+  ([Dobres et al., 2017](https://pubmed.ncbi.nlm.nih.gov/28166901/)), so the dark
+  themes are a reasonable choice too.
+- **Soft dark.** Accessibility guidance warns that pure white on pure black can
+  blur ("halation") for viewers with astigmatism. This rests on practitioner
+  guidance more than controlled studies.
+- **Color vision.** Each theme uses one text color and depends on light/dark
+  difference, not hue, so none relies on telling colors apart. Amber uses orange
+  from the Okabe-Ito color-blind-safe palette.
+
 ## Run from source
 
 Use Python 3.10+ from python.org (Apple's built-in Python crashes on the overlay).
