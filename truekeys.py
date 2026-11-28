@@ -487,10 +487,13 @@ class App:
 
         self.root = tk.Tk()
         self.root.title(APP)
-        self.root.geometry(self.OFFSCREEN)
+        self.visible = False
+        self.root.geometry("1x1+0+60" if IS_MAC else self.OFFSCREEN)
         self.root.update_idletasks()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
+        if IS_MAC:
+            self.root.attributes("-alpha", 0.0)
         self.hist_label = tk.Label(self.root, text="", anchor="w", justify="left")
         self.label = tk.Label(self.root, text="", anchor="w", justify="left")
         self.apply_style()
@@ -544,6 +547,22 @@ class App:
         except OSError:
             return 0
 
+    def opacity(self):
+        try:
+            return min(1.0, max(0.2, float(self.cfg.get("opacity", 0.88))))
+        except (TypeError, ValueError):
+            return 0.88
+
+    def hide_overlay(self):
+        if IS_MAC:
+            # macOS stops drawing a window that is off every screen, and the next time it
+            # appears it is blank. So stay on screen, but invisible and one pixel big.
+            self.root.attributes("-alpha", 0.0)
+            self.root.geometry("1x1")
+        else:
+            self.root.geometry(self.OFFSCREEN)   # nothing left to click on by accident
+        self.visible = False
+
     def apply_style(self):
         c = self.cfg
         family = c.get("font_family") or ("Menlo" if IS_MAC else "Consolas" if IS_WIN else "DejaVu Sans Mono")
@@ -561,7 +580,8 @@ class App:
             self.label.configure(font=font, fg=c.get("text_color", "#FFFFFF"),
                                  bg=c.get("background_color", "#1E1E1E"), padx=pad, pady=pad // 2)
             self.root.configure(bg=c.get("background_color", "#1E1E1E"))
-            self.root.attributes("-alpha", min(1.0, max(0.2, float(c.get("opacity", 0.88)))))
+            if self.visible or not IS_MAC:
+                self.root.attributes("-alpha", self.opacity())
         except Exception:
             self.say("A setting has a bad value - check colors and sizes", 6)
         self.shown_text = None
@@ -909,7 +929,7 @@ class App:
             return
         self.shown_text = state
         if not text and not hist:
-            self.root.geometry(self.OFFSCREEN)   # hidden: nothing to click on by accident
+            self.hide_overlay()
             return
         self.hist_label.pack_forget()
         self.label.pack_forget()
@@ -919,6 +939,8 @@ class App:
         if text:
             self.label.configure(text=text)
             self.label.pack(fill="x")
+        if IS_MAC:
+            self.root.geometry("")               # back to its natural size
         self.root.update_idletasks()
         w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -933,6 +955,10 @@ class App:
         self.root.geometry("+%d+%d" % (cx - w // 2, y))
         self.root.attributes("-topmost", True)
         self.root.lift()
+        if IS_MAC and not self.visible:
+            self.root.update_idletasks()
+            self.root.attributes("-alpha", self.opacity())
+        self.visible = True
 
     # --- mouse
     def drag_start(self, e):
@@ -1095,7 +1121,7 @@ def selftest(out_dir):
     step(10, lambda: note("status icon", app.status is not None or not (IS_MAC or IS_WIN), app.status_error or ""))
     step(10, lambda: typed("ls -La"))
     step(300, lambda: note("true case", app.interp.render() == "ls%s-La" % sp, repr(app.interp.render())))
-    step(10, lambda: note("overlay on screen", app.root.winfo_x() > -1000, app.root.geometry()))
+    step(10, lambda: note("overlay on screen", app.visible and app.root.winfo_x() > -1000, app.root.geometry()))
     step(10, lambda: typed("\nPing Host\n"))
     step(300, lambda: note("history", app.interp.history == ["ls%s-La \u23ce" % sp], repr(app.interp.history)))
     step(300, lambda: shot("1_overlay"))
@@ -1118,6 +1144,11 @@ def selftest(out_dir):
     step(10, app.close_settings_window)
     step(10, lambda: typed("after"))
     step(500, lambda: shot("3_after_settings"))
+    step(10, app.interp.clear)
+    step(700, lambda: note("hidden when idle", not app.visible, app.root.geometry()))
+    step(10, lambda: typed("Back Again"))
+    step(500, lambda: note("shown again", app.visible and app.root.winfo_reqwidth() > 50, app.root.geometry()))
+    step(10, lambda: shot("5_back_from_hidden"))
     if IS_MAC or IS_WIN:
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu pause", app.paused or app.status is None))
