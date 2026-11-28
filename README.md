@@ -18,8 +18,11 @@ Get `TrueKeys-mac.zip` (Apple Silicon) or `TrueKeys.exe` from the
 3. Allow **TrueKeys** under System Settings > Privacy & Security >
    **Input Monitoring**, then quit and reopen it.
 
-Each new download counts as a new app, so the Input Monitoring step repeats after
-an update.
+**After every update:** macOS treats each new build as a different app. The old
+TrueKeys entry under Input Monitoring stays switched on but no longer works, and
+macOS does not ask again. Select it, remove it with the − button, then add the new
+app and switch it on. TrueKeys notices as soon as access is granted (no restart),
+and the Keys menu has a **Keyboard permission…** shortcut to that settings page.
 
 ## Use it
 

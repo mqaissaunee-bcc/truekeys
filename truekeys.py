@@ -37,6 +37,7 @@ DEFAULTS = {
     "margin": 80,                    # distance from the screen edge, in pixels
     "custom_x": None,
     "custom_y": None,
+    "custom_anchor": "top",          # "bottom": custom_y is the bottom edge, so lines grow upward
     "clear_after_seconds": 3.0,      # 0 = never clear
     "max_characters": 40,
     "space_symbol": "␣",        # what a typed space looks like; use " " for a plain gap
@@ -376,7 +377,20 @@ def make_listener(on_press, on_release):
 
 
 # ------------------------------------------------------- menu bar / tray icon
-MENU_ITEMS = (("Settings…", "settings"), ("Pause", "pause"), ("Quit " + APP, "quit"))
+MENU_ITEMS = (("Settings…", "settings"), ("Pause", "pause"),
+              ("Keyboard permission…", "permission"), ("Quit " + APP, "quit"))
+INPUT_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+
+
+def mac_keyboard_access(request=False):
+    """True/False: may this app see key presses (macOS Input Monitoring)? None if unknown."""
+    try:
+        import Quartz
+        if request:
+            Quartz.CGRequestListenEventAccess()      # shows the system prompt the first time
+        return bool(Quartz.CGPreflightListenEventAccess())
+    except Exception:
+        return None
 
 
 class MacStatusItem:
@@ -512,10 +526,10 @@ class App:
             for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
                 widget.bind(seq, self.show_menu)
 
-        self.listener = make_listener(
-            lambda k, *a: self.events.put(("down", k)),
-            lambda k, *a: self.events.put(("up", k)))
-        self.listener.start()
+        self.quitting = False
+        self.permission_checked = False
+        self.permission_state = None
+        self.start_listener()
         if self.cfg.get("menu_bar_icon", True):
             try:
                 command = lambda cmd: self.events.put(("cmd", cmd))   # noqa: E731
@@ -529,7 +543,7 @@ class App:
                      APP, " or the menu bar icon" if self.status and IS_MAC else
                      " or the tray icon" if self.status else "", " · %s pauses" % hot if hot else ""), 5)
         if IS_MAC:
-            self.root.after(1500, self.check_mac_permission)
+            self.root.after(1200, self.check_mac_permission)
             for cmd in ("tk::mac::ReopenApplication", "tk::mac::ShowPreferences"):
                 try:   # clicking the Dock icon, or TrueKeys > Settings, opens the settings window
                     self.root.createcommand(cmd, self.open_settings_window)
@@ -610,7 +624,7 @@ class App:
             self.say("Settings are at " + self.path, 8)
 
     def reset_position(self):
-        self.cfg.update(position="bottom-center", custom_x=None, custom_y=None)
+        self.cfg.update(position="bottom-center", custom_x=None, custom_y=None, custom_anchor="top")
         save_settings(self.path, self.cfg)
         self.mtime = self._mtime()
         self.shown_text = None
@@ -949,6 +963,10 @@ class App:
         m = int(c.get("margin", 80))
         if c.get("position") == "custom" and c.get("custom_x") is not None:
             cx, y = int(c["custom_x"]), int(c.get("custom_y") or 0)
+            if c.get("custom_anchor") == "bottom":
+                y -= h                            # dragged to the lower half: grow upward
+            cx = max(w // 2, min(cx, sw - w // 2))    # and never slide off the screen
+            y = max(0, min(y, sh - h))
         else:
             vert, _, horiz = str(c.get("position", "bottom-center")).partition("-")
             cx = m + w // 2 if horiz == "left" else sw - m - w // 2 if horiz == "right" else sw // 2
@@ -973,9 +991,12 @@ class App:
         if not self.dragging:
             return
         self.dragging = None
+        top, height = self.root.winfo_y(), self.root.winfo_height()
+        low = top + height / 2 > self.root.winfo_screenheight() / 2
         self.cfg.update(position="custom",
                         custom_x=self.root.winfo_x() + self.root.winfo_width() // 2,
-                        custom_y=self.root.winfo_y())
+                        custom_y=top + height if low else top,
+                        custom_anchor="bottom" if low else "top")
         save_settings(self.path, self.cfg)
         self.mtime = self._mtime()
         self.sync_vars()
@@ -1004,17 +1025,40 @@ class App:
             self.open_settings_window()
         elif cmd == "pause":
             self.toggle_pause()
+        elif cmd == "permission":
+            try:
+                subprocess.Popen(["open", INPUT_PANE])
+            except Exception:
+                pass
         elif cmd == "quit":
             self.quit()
             return True
         return False
 
     def check_mac_permission(self):
-        # IS_TRUSTED only reflects the old Accessibility grant; on newer macOS
-        # Input Monitoring alone is enough, so only nag if no key has arrived.
-        if not getattr(self.listener, "IS_TRUSTED", True) and not self.last_key:
-            self.say("No keys showing? Allow this app (or Terminal) in System Settings "
-                     "\u203a Privacy & Security \u203a Input Monitoring, then restart it", 12)
+        """Until the first key arrives, keep checking that macOS lets us see the keyboard.
+        A new build of the app counts as a new app to macOS: the old entry in Input
+        Monitoring stays switched on but no longer applies, and nothing asks again."""
+        if self.last_key or self.quitting:
+            return
+        first = not self.permission_checked
+        self.permission_checked = True
+        allowed = mac_keyboard_access(request=first)
+        self.permission_state = allowed
+        if allowed is False and first:
+            self.say("TrueKeys can't see the keyboard yet.\n"
+                     "System Settings \u203a Privacy & Security \u203a Input Monitoring:\n"
+                     "remove TrueKeys with the \u2212 button, add it again, switch it on.", 25)
+        if allowed and not self.listener.is_alive():
+            self.start_listener()                    # permission arrived: no restart needed
+            self.say("Keyboard access granted \u00b7 start typing", 4)
+        self.root.after(2000, self.check_mac_permission)
+
+    def start_listener(self):
+        self.listener = make_listener(
+            lambda k, *a: self.events.put(("down", k)),
+            lambda k, *a: self.events.put(("up", k)))
+        self.listener.start()
 
     def tick(self):
         try:
@@ -1055,6 +1099,7 @@ class App:
         self.root.after(20, self.tick)
 
     def quit(self, *_):
+        self.quitting = True
         for stop in (self.listener.stop, getattr(self.status, "remove", None)):
             try:
                 if stop:
@@ -1120,6 +1165,9 @@ def selftest(out_dir):
     sp = DEFAULTS["space_symbol"]
     step(300, lambda: note("tk", True, "Tk %s, Python %s" % (app.root.tk.eval("info patchlevel"), sys.version.split()[0])))
     step(10, lambda: note("status icon", app.status is not None or not (IS_MAC or IS_WIN), app.status_error or ""))
+    if IS_MAC:
+        step(1500, lambda: log.append("NOTE keyboard access reported by macOS: %r, listener alive: %r"
+                                      % (app.permission_state, app.listener.is_alive())))
     step(10, lambda: typed("ls -La"))
     step(300, lambda: note("true case", app.interp.render() == "ls%s-La" % sp, repr(app.interp.render())))
     step(10, lambda: note("overlay on screen", app.visible and app.root.winfo_width() > 50 and app.root.winfo_x() > -1000,
@@ -1158,6 +1206,18 @@ def selftest(out_dir):
         step(400, lambda: shot("4_paused"))
         step(10, lambda: app.status and app.status.click("pause"))
         step(400, lambda: note("menu resume", not app.paused))
+    def low_custom():
+        sh = app.root.winfo_screenheight()
+        app.cfg.update(position="custom", custom_x=app.root.winfo_screenwidth() // 2,
+                       custom_y=sh - 20, custom_anchor="bottom")
+        app.shown_text = None
+        typed("one\ntwo\nthree")
+    step(10, app.interp.clear)
+    step(300, low_custom)
+    step(600, lambda: note("custom position stays on screen",
+                           app.root.winfo_y() + app.root.winfo_height() <= app.root.winfo_screenheight()
+                           and app.root.winfo_height() > 60, app.root.geometry()))
+    step(10, lambda: shot("6_custom_low"))
     step(10, lambda: put(("cmd", "quit")))
 
     def run(i=0):
