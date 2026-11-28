@@ -363,6 +363,7 @@ class App:
         try:
             font = self.tkfont.Font(family=family, size=int(c.get("font_size", 40)),
                                     weight="bold" if c.get("bold", True) else "normal")
+            self.font = font     # keep a reference, or Tk discards the font
             pad = int(c.get("padding", 18))
             self.label.configure(font=font, fg=c.get("text_color", "#FFFFFF"),
                                  bg=c.get("background_color", "#1E1E1E"), padx=pad, pady=pad // 2)

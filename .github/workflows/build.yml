@@ -15,18 +15,31 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install pynput pyinstaller
+      - name: Install python.org Python 3.15 (same Python and Tk as tested on the Mac)
+        if: runner.os == 'macOS'
+        run: |
+          for V in $(curl -s https://www.python.org/ftp/python/ | grep -o '3\.15\.[0-9]*' | sort -t. -k3 -n -u -r); do
+            if curl -fsSL -o python.pkg "https://www.python.org/ftp/python/$V/python-$V-macos11.pkg"; then echo "Using Python $V"; break; fi
+          done
+          sudo installer -pkg python.pkg -target /
+          PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3.15
+          $PY -c "import sys, tkinter; print(sys.version); print('Tk', tkinter.Tcl().eval('info patchlevel'))"
+          $PY -m pip install pynput pyinstaller
+          echo "PY=$PY" >> "$GITHUB_ENV"
       - name: Build Mac app (Apple Silicon)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --windowed --name TrueKeys \
+          $PY -m PyInstaller --windowed --name TrueKeys \
             --osx-bundle-identifier io.github.mqaissaunee-bcc.truekeys \
             --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin \
             truekeys.py
           ditto -c -k --keepParent dist/TrueKeys.app TrueKeys-mac.zip
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.15"
+      - if: runner.os == 'Windows'
+        run: pip install pynput pyinstaller
       - name: Build Windows app
         if: runner.os == 'Windows'
         run: >
