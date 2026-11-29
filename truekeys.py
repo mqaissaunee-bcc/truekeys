@@ -588,6 +588,8 @@ class App:
         self.root = tk.Tk()
         self.root.title(APP)
         self.visible = False
+        self.target_xy = None
+        self.forced_moves = 0
         self.root.geometry("1x1+0+60" if FADE_HIDE else self.OFFSCREEN)
         self.root.update_idletasks()
         self.root.overrideredirect(True)
@@ -1118,13 +1120,35 @@ class App:
             vert, _, horiz = str(c.get("position", "bottom-center")).partition("-")
             cx = m + w // 2 if horiz == "left" else sw - m - w // 2 if horiz == "right" else sw // 2
             y = m if vert == "top" else sh - m - h
-        self.root.geometry("+%d+%d" % (cx - w // 2, y))
+        # Raise first, then move, then apply at once. On Windows, raising a window after
+        # asking Tk to move it can cancel the move, leaving the overlay where it was.
         self.root.attributes("-topmost", True)
         self.root.lift()
+        self.root.update_idletasks()
+        x = cx - w // 2
+        self.root.geometry("+%d+%d" % (x, y))
+        self.root.update_idletasks()
+        self.target_xy = (x, y)
+        if IS_WIN and self.window_xy() != (x, y):
+            self.force_move(x, y)
         if FADE_HIDE and not self.visible:
-            self.root.update_idletasks()
             self.root.attributes("-alpha", self.opacity())
         self.visible = True
+
+    def window_xy(self):
+        """Where Tk says the overlay is on screen."""
+        return self.root.winfo_x(), self.root.winfo_y()
+
+    def force_move(self, x, y):
+        """Windows only: move the overlay with the system call when Tk did not."""
+        try:
+            import ctypes
+            SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
+            ctypes.windll.user32.SetWindowPos(int(self.root.wm_frame(), 16), 0, int(x), int(y), 0, 0,
+                                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            self.forced_moves += 1
+        except Exception:
+            pass
 
     # --- mouse
     def drag_start(self, e):
@@ -1346,12 +1370,21 @@ def selftest(out_dir):
     step(600, lambda: shot("2_settings"))
     step(10, app.close_settings_window)
     step(10, lambda: typed("after"))
-    step(500, lambda: shot("3_after_settings"))
+    step(500, lambda: placed("placed correctly after settings close"))
+    step(10, lambda: shot("3_after_settings"))
     step(10, app.interp.clear)
     step(700, lambda: note("hidden when idle", not app.visible, app.root.geometry()))
     step(10, lambda: typed("Back Again"))
-    step(500, lambda: note("shown again", app.visible and app.root.winfo_width() > 50 and app.root.winfo_x() > -1000,
-                           app.root.geometry()))
+    def placed(name):
+        """The overlay must really be where the settings say (bottom-centre by default)."""
+        app.root.update_idletasks()
+        w, h = app.root.winfo_width(), app.root.winfo_height()
+        want = ((app.root.winfo_screenwidth() - w) // 2,
+                app.root.winfo_screenheight() - int(app.cfg["margin"]) - h)
+        got = app.window_xy()
+        note(name, app.visible and w > 50 and abs(got[0] - want[0]) <= 2 and abs(got[1] - want[1]) <= 2,
+             "at %r, expected %r, size %dx%d, forced moves %d" % (got, want, w, h, app.forced_moves))
+    step(500, lambda: placed("shown again in the right place"))
     step(10, lambda: shot("5_back_from_hidden"))
     if IS_MAC or IS_WIN:
         step(10, lambda: app.status and app.status.click("pause"))
@@ -1379,6 +1412,15 @@ def selftest(out_dir):
         step(400, lambda: shot("theme_" + slug))
     for _name in THEME_NAMES:
         try_theme(_name)
+    step(100, lambda: placed("placed correctly after theme switches"))
+
+    def glyphs():                 # every symbol the overlay can show, in the main font
+        app.interp.clear()
+        app.say("\u23ce \u21b5 \u232b \u21e5 \u2423 \u2190\u2191\u2192\u2193 \u00d73 \u00b7 \u23f8 \u25b6 "
+                "\u2303\u2325\u21e7\u2318", 3)
+    step(10, lambda: app.apply_theme("Dark"))
+    step(1700, glyphs)
+    step(500, lambda: shot("7_glyphs"))
 
     def low_custom():
         sh = app.root.winfo_screenheight()
