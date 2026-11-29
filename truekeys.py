@@ -63,6 +63,8 @@ KEY_LABELS = {
     "caps_lock": "Caps", "insert": "Ins", "print_screen": "PrtSc", "space": "Space",
     "menu": "Menu", "num_lock": "NumLk", "scroll_lock": "ScrLk", "pause": "Pause",
 }
+if IS_WIN:
+    KEY_LABELS["enter"] = "\u21b5"      # the default Windows fonts have no glyph for U+23CE
 MOD_ORDER = ("ctrl", "alt", "shift", "cmd")
 MOD_WORDS = {"ctrl": "Ctrl", "alt": "Option" if IS_MAC else "Alt", "shift": "Shift",
              "cmd": "Cmd" if IS_MAC else ("Win" if IS_WIN else "Super")}
@@ -220,7 +222,8 @@ class Interpreter:
     # --- helpers
     def _mod_text(self, mods, label):
         style = self.cfg.get("modifier_style", "auto")
-        symbols = style == "symbols" or (style == "auto" and IS_MAC)
+        # The Mac modifier symbols are missing from the default Windows fonts.
+        symbols = IS_MAC and style in ("symbols", "auto") or (style == "symbols" and not IS_WIN)
         names = [m for m in MOD_ORDER if m in mods]
         if symbols:
             return "".join(MOD_SYMBOLS[m] for m in names) + label
@@ -742,7 +745,8 @@ class App:
     def preview_history(self):
         n = int(self.cfg.get("history_lines", 0) or 0)
         sp = str(self.cfg.get("space_symbol", " "))
-        return "\n".join(["cd%s/var/log \u23ce" % sp, "ls%s-La \u23ce" % sp][-n:]) if n > 0 else ""
+        enter = KEY_LABELS["enter"]
+        return "\n".join(["cd%s/var/log %s" % (sp, enter), "ls%s-La %s" % (sp, enter)][-n:]) if n > 0 else ""
 
     def open_settings_window(self, *_):
         tk = self.tk
@@ -1350,7 +1354,7 @@ def selftest(out_dir):
     step(10, lambda: note("overlay on screen", app.visible and app.root.winfo_width() > 50 and app.root.winfo_x() > -1000,
                           app.root.geometry()))
     step(10, lambda: typed("\nPing Host\n"))
-    step(300, lambda: note("history", app.interp.history == ["ls%s-La \u23ce" % sp], repr(app.interp.history)))
+    step(300, lambda: note("history", app.interp.history == ["ls%s-La %s" % (sp, KEY_LABELS["enter"])], repr(app.interp.history)))
     step(300, lambda: shot("1_overlay"))
     step(10, lambda: typed("sudo dnf update\nSecret"))
     step(300, lambda: note("password hidden", app.interp.masked and "Secret" not in repr(app.shown_text), repr(app.shown_text)))
@@ -1414,10 +1418,12 @@ def selftest(out_dir):
         try_theme(_name)
     step(100, lambda: placed("placed correctly after theme switches"))
 
-    def glyphs():                 # every symbol the overlay can show, in the main font
+    def glyphs():                 # every symbol the overlay really uses on this platform
         app.interp.clear()
-        app.say("\u23ce \u21b5 \u232b \u21e5 \u2423 \u2190\u2191\u2192\u2193 \u00d73 \u00b7 \u23f8 \u25b6 "
-                "\u2303\u2325\u21e7\u2318", 3)
+        i = Interpreter(dict(app.cfg, modifier_style="symbols"))
+        keys = " ".join(KEY_LABELS[k] for k in ("enter", "backspace", "tab", "left", "up", "right", "down"))
+        app.say("%s %s \u00d73 \u23f8 \u25b6 %s" % (keys, DEFAULTS["space_symbol"],
+                                                    i._mod_text({"ctrl", "alt", "shift", "cmd"}, "K")), 3)
     step(10, lambda: app.apply_theme("Dark"))
     step(1700, glyphs)
     step(500, lambda: shot("7_glyphs"))
