@@ -3,7 +3,8 @@
 Shows your keystrokes on screen exactly as typed, so a class can follow along:
 `a` is `a`, `A` is `A`. Shortcuts show as `Ctrl+C` or `⌘C`.
 
-**Status:** tested on macOS. The Windows build is not yet tested.
+**Status:** tested by hand on macOS. The Windows build passes the automated
+self-test on a real Windows machine but has not yet been tried by hand.
 
 ## Download
 
