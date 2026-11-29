@@ -35,7 +35,12 @@ and the Keys menu has a **Keyboard permission…** shortcut to that settings pag
   bar icon shows ⏸ while paused. You can record a different shortcut in Settings.
 - After a command starting with `sudo`, `su`, `ssh`, `scp`, `sftp` or `passwd`, typing
   is hidden until the next Enter. This is a best-effort guess, not a guarantee:
-  pause by hand for anything else sensitive.
+  pause by hand for anything else sensitive. Switch it off in Settings or the Keys
+  menu ("Hide typing after sudo, ssh") when you want everything shown; your sudo
+  password will then appear on the overlay unless you pause first.
+- Settings, including the theme, are kept per user (Mac: `~/Library/Application
+  Support/TrueKeys`, Windows: `%APPDATA%\TrueKeys`), so they carry over when you
+  replace the app with a newer build.
 - The **Keys** icon in the Mac menu bar (tray icon on Windows) has Settings, Pause
   and Quit. Right-clicking the overlay offers the same.
 - Drag the overlay to move it.

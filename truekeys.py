@@ -143,16 +143,41 @@ if IS_MAC:  # on a Mac, right Option is just Option
 
 
 # ----------------------------------------------------------------- settings
-def settings_path():
+def legacy_settings_paths():
+    """Where earlier versions kept settings: beside the app, or in the home folder."""
     if getattr(sys, "frozen", False):
         base = os.path.dirname(sys.executable)
         if IS_MAC and ".app/Contents/MacOS" in base:
             base = os.path.abspath(os.path.join(base, "..", "..", ".."))
     else:
         base = os.path.dirname(os.path.abspath(__file__))
-    if not os.access(base, os.W_OK) or "AppTranslocation" in base:
-        base = os.path.expanduser("~")
-    return os.path.join(base, SETTINGS_NAME)
+    return [os.path.join(base, SETTINGS_NAME), os.path.join(os.path.expanduser("~"), SETTINGS_NAME)]
+
+
+def settings_path():
+    """One fixed place per user, so settings survive replacing the app with a new build."""
+    home = os.path.expanduser("~")
+    if IS_MAC:
+        folder = os.path.join(home, "Library", "Application Support", APP)
+    elif IS_WIN:
+        folder = os.path.join(os.environ.get("APPDATA") or home, APP)
+    else:
+        folder = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), APP.lower())
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return os.path.join(home, SETTINGS_NAME)
+    path = os.path.join(folder, "settings.json")
+    if not os.path.exists(path):                     # first run of this version: carry settings over
+        for old in legacy_settings_paths():
+            try:
+                if os.path.exists(old):
+                    with open(old, "r", encoding="utf-8") as src, open(path, "w", encoding="utf-8") as dst:
+                        dst.write(src.read())
+                    break
+            except OSError:
+                pass
+    return path
 
 
 def load_settings(path):
@@ -436,7 +461,8 @@ def make_listener(on_press, on_release):
 
 
 # ------------------------------------------------------- menu bar / tray icon
-MENU_ITEMS = (("Settings…", "settings"), ("Pause", "pause"),
+HIDE_LABEL = "Hide typing after sudo, ssh"
+MENU_ITEMS = (("Settings…", "settings"), ("Pause", "pause"), (HIDE_LABEL, "toggle_hide"),
               ("Keyboard permission…", "permission"), ("Quit " + APP, "quit"))
 INPUT_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
 
@@ -479,7 +505,7 @@ class MacStatusItem:
             mi.setRepresentedObject_(cmd)
             self.menu.addItem_(mi)
             self.entries[cmd] = mi
-            if cmd == "pause":                       # Theme submenu sits under Pause
+            if cmd == "toggle_hide":                 # Theme submenu sits under the toggles
                 parent = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Theme", None, "")
                 sub = NSMenu.alloc().init()
                 for name in THEME_NAMES:
@@ -496,6 +522,9 @@ class MacStatusItem:
     def set_theme(self, current):
         for name in THEME_NAMES:
             self.entries["theme:" + name].setState_(1 if name == current else 0)
+
+    def set_hide(self, on):
+        self.entries["toggle_hide"].setState_(1 if on else 0)
 
     def set_paused(self, paused):
         self.item.button().setTitle_("⏸ Keys" if paused else "⌨ Keys")
@@ -524,6 +553,7 @@ class WinTrayIcon:
         d.rectangle((16, 38, 48, 44), fill="#FFFFFF")
         self.paused = False
         self.theme = None
+        self.hide = True
         self.on_command = on_command
 
         def theme_item(name):
@@ -532,6 +562,8 @@ class WinTrayIcon:
         items = [pystray.MenuItem("Settings…", lambda *_: on_command("settings"), default=True),
                  pystray.MenuItem(lambda *_: "Resume" if self.paused else "Pause",
                                   lambda *_: on_command("pause")),
+                 pystray.MenuItem(HIDE_LABEL, lambda *_: on_command("toggle_hide"),
+                                  checked=lambda _item: self.hide),
                  pystray.MenuItem("Theme", pystray.Menu(*[theme_item(n) for n in THEME_NAMES])),
                  pystray.MenuItem("Quit " + APP, lambda *_: on_command("quit"))]
         self.icon = pystray.Icon(APP, img, APP, pystray.Menu(*items))
@@ -546,6 +578,13 @@ class WinTrayIcon:
 
     def set_theme(self, current):
         self.theme = current
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def set_hide(self, on):
+        self.hide = bool(on)
         try:
             self.icon.update_menu()
         except Exception:
@@ -611,6 +650,9 @@ class App:
         for name in THEME_NAMES:
             theme_menu.add_radiobutton(label=name, value=name, variable=self.theme_var,
                                        command=lambda n=name: self.apply_theme(n))
+        self.hide_var = tk.BooleanVar(value=bool(self.cfg.get("auto_hide_passwords", True)))
+        self.menu.add_checkbutton(label=HIDE_LABEL, variable=self.hide_var,
+                                  command=lambda: self.set_auto_hide(self.hide_var.get()))
         self.menu.add_cascade(label="Theme", menu=theme_menu)
         self.menu.add_command(label="Reset position", command=self.reset_position)
         self.menu.add_separator()
@@ -1043,13 +1085,29 @@ class App:
         if self.settings_win is None:                # show what it looks like for a moment
             self.say("Theme: " + name, 1.5)
 
+    def set_auto_hide(self, on):
+        self.cfg["auto_hide_passwords"] = bool(on)
+        save_settings(self.path, self.cfg)
+        self.mtime = self._mtime()
+        self.sync_vars()
+        self.theme_changed()
+        self.shown_text = None
+        if self.settings_win is None:
+            self.say("Typing after sudo and ssh is hidden until Enter" if on
+                     else "Showing everything, including what follows sudo", 2.5)
+
     def theme_changed(self):
         """Keep the menus' check marks and the note in Settings in step with the theme."""
         current = self.cfg.get("theme", "Custom")
+        hide = bool(self.cfg.get("auto_hide_passwords", True))
+        if not hide:
+            self.interp.masked = False
         try:
             self.theme_var.set(current)
+            self.hide_var.set(hide)
             if self.status is not None:
                 self.status.set_theme(current)
+                self.status.set_hide(hide)
         except Exception:
             pass
         self.update_theme_note()
@@ -1203,6 +1261,8 @@ class App:
             self.open_settings_window()
         elif cmd == "pause":
             self.toggle_pause()
+        elif cmd == "toggle_hide":
+            self.set_auto_hide(not self.cfg.get("auto_hide_passwords", True))
         elif cmd.startswith("theme:"):
             self.apply_theme(cmd[6:])
         elif cmd == "permission":
@@ -1360,6 +1420,18 @@ def selftest(out_dir):
     step(300, lambda: note("password hidden", app.interp.masked and "Secret" not in repr(app.shown_text), repr(app.shown_text)))
     step(10, lambda: typed("\nok"))
     step(300, lambda: note("unhidden after Enter", not app.interp.masked and app.interp.render() == "ok", repr(app.interp.render())))
+    def click(cmd):
+        if app.status is not None:
+            app.status.click(cmd)
+        else:
+            put(("cmd", cmd))
+    step(10, lambda: click("toggle_hide"))
+    step(300, lambda: typed("\nsudo ls\nVisible"))
+    step(300, lambda: note("hiding can be switched off", app.cfg["auto_hide_passwords"] is False
+                           and not app.interp.masked and app.interp.render() == "Visible", repr(app.shown_text)))
+    step(10, lambda: click("toggle_hide"))
+    step(300, lambda: note("hiding switched back on", app.cfg["auto_hide_passwords"] is True))
+    step(10, lambda: setattr(app, "notice", ""))
     step(10, lambda: put(("cmd", "settings")))
     step(600, lambda: note("settings window", app.settings_win is not None and bool(app.settings_win.winfo_viewable()),
                            "%s state=%s screen=%dx%d" % (app.settings_win.geometry(), app.settings_win.state(),
