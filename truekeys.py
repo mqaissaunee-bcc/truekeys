@@ -50,6 +50,7 @@ DEFAULTS = {
     "settings_version": 3,
     "history_lines": 0,              # finished command lines kept above the current one (0 = off)
     "history_seconds": 15.0,         # how long history stays after the last key
+    "backspace_erases": True,        # Backspace removes the last character shown, like on the real line
     "auto_hide_passwords": True,     # hide typing after sudo/su/ssh... until Enter
     "menu_bar_icon": True,           # Mac menu bar / Windows tray icon
     "theme": "Dark",                 # one of THEMES below, or "Custom"
@@ -381,6 +382,12 @@ class Interpreter:
             self.line = self.line[:-1]
         elif raw is not None:
             self.line += raw
+
+        # A corrected typo: take the character back off the overlay instead of adding a symbol.
+        if (name == "backspace" and not combo and not shift and cfg.get("backspace_erases", True)
+                and not self.fresh_line and self.tokens and self.tokens[-1][0] == "char"):
+            self.tokens.pop()
+            return True
 
         visible = True
         if raw is not None and not combo:
@@ -802,7 +809,7 @@ class App:
         self.sync_vars()
 
     BOOL_KEYS = ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos",
-                 "combo_uppercase", "auto_hide_passwords")
+                 "combo_uppercase", "auto_hide_passwords", "backspace_erases")
     POSITIONS = ["bottom-center", "bottom-left", "bottom-right",
                  "top-center", "top-left", "top-right", "custom"]
     SPACE_CHOICES = {"␣  (open box)": "␣", "·  (dot)": "·", "blank gap": " "}
@@ -943,6 +950,7 @@ class App:
         add("Keep earlier lines for (seconds)", lambda: ttk.Spinbox(
             frm, textvariable=v["history_seconds"], from_=1, to=600, increment=5, width=6))
         check("clear_on_enter", "Start a fresh line after Enter")
+        check("backspace_erases", "Backspace erases the last character shown (no \u232b symbol)")
         check("show_special_keys", "Show special keys (Enter, Backspace, Tab, arrows)")
         check("show_modifier_combos", "Show shortcuts (Ctrl+C, ⌘Tab)")
         check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
