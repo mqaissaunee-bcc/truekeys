@@ -3,8 +3,7 @@
 Shows your keystrokes on screen exactly as typed, so a class can follow along:
 `a` is `a`, `A` is `A`. Shortcuts show as `Ctrl+C` or `⌘C`.
 
-**Status:** tested by hand on macOS. The Windows build passes the automated
-self-test on a real Windows machine but has not yet been tried by hand.
+**Status:** tested by hand on macOS and on a Windows classroom PC.
 
 ## Download
 
@@ -48,6 +47,16 @@ and the Keys menu has a **Keyboard permission…** shortcut to that settings pag
 Settings cover font, size, colors, opacity, position, how long keys and earlier
 lines stay on screen, how spaces and shortcuts are shown, and the pause shortcut.
 Changes apply as you make them.
+
+## Classroom PCs that reset (Deep Freeze and similar)
+
+On a PC that is wiped at every restart, anything saved on the PC is lost, the app
+and its settings included. Keep both on a USB drive:
+
+1. Copy `TrueKeys.exe` to the USB drive and run it from there.
+2. In Settings, tick **Keep settings beside the app**. Your theme, position and
+   shortcut are then stored in `truekeys_settings.json` next to the app.
+3. In class, plug in the drive and start `TrueKeys.exe` from it.
 
 ## Themes
 

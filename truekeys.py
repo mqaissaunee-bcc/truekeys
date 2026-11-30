@@ -155,7 +155,12 @@ def legacy_settings_paths():
 
 
 def settings_path():
-    """One fixed place per user, so settings survive replacing the app with a new build."""
+    """Beside the app if a settings file is kept there (portable: USB drive, or a PC that
+    is wiped on restart); otherwise one fixed place per user, so settings survive
+    replacing the app with a new build."""
+    portable = legacy_settings_paths()[0]
+    if os.path.exists(portable):
+        return portable
     home = os.path.expanduser("~")
     if IS_MAC:
         folder = os.path.join(home, "Library", "Application Support", APP)
@@ -169,7 +174,7 @@ def settings_path():
         return os.path.join(home, SETTINGS_NAME)
     path = os.path.join(folder, "settings.json")
     if not os.path.exists(path):                     # first run of this version: carry settings over
-        for old in legacy_settings_paths():
+        for old in legacy_settings_paths()[1:]:
             try:
                 if os.path.exists(old):
                     with open(old, "r", encoding="utf-8") as src, open(path, "w", encoding="utf-8") as dst:
@@ -772,6 +777,30 @@ class App:
 
 
     # --- settings window
+    def is_portable(self):
+        return os.path.abspath(self.path) == os.path.abspath(legacy_settings_paths()[0])
+
+    def set_portable(self, on):
+        """Keep the settings file beside the app (on) or in the per-user folder (off)."""
+        beside = legacy_settings_paths()[0]
+        if on:
+            try:
+                with open(beside, "w", encoding="utf-8") as f:
+                    json.dump(self.cfg, f, indent=2, ensure_ascii=False)
+                self.path = beside
+            except OSError:
+                self.say("Can't write beside the app here, so settings stay where they were", 4)
+        else:
+            try:
+                if os.path.exists(beside):
+                    os.remove(beside)
+            except OSError:
+                pass
+            self.path = settings_path()
+            save_settings(self.path, self.cfg)
+        self.mtime = self._mtime()
+        self.sync_vars()
+
     BOOL_KEYS = ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos",
                  "combo_uppercase", "auto_hide_passwords")
     POSITIONS = ["bottom-center", "bottom-left", "bottom-right",
@@ -845,6 +874,7 @@ class App:
             row[0] += 1
 
         v["theme"] = tk.StringVar()
+        v["portable"] = tk.BooleanVar()
         v["font_family"] = tk.StringVar()
         v["font_size"] = tk.StringVar()
         v["text_color"] = tk.StringVar()
@@ -916,6 +946,7 @@ class App:
         check("show_special_keys", "Show special keys (Enter, Backspace, Tab, arrows)")
         check("show_modifier_combos", "Show shortcuts (Ctrl+C, ⌘Tab)")
         check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
+        check("portable", "Keep settings beside the app (USB drive, or a PC that resets)")
 
         btns = ttk.Frame(outer)
         btns.grid(row=1, column=0, columnspan=2, sticky="e", pady=(16, 0))
@@ -982,6 +1013,7 @@ class App:
         self._loading = True
         try:
             v["theme"].set(c.get("theme") if c.get("theme") in THEME_NAMES else "Custom")
+            v["portable"].set(self.is_portable())
             self.update_theme_note()
             shown_font = c.get("font_family") or ("Menlo" if IS_MAC else "Consolas" if IS_WIN else "DejaVu Sans Mono")
             v["font_family"].set(shown_font)
@@ -1016,6 +1048,12 @@ class App:
         if self._loading or not self.vars:
             return
         v, c = self.vars, self.cfg
+        try:
+            if bool(v["portable"].get()) != self.is_portable():
+                self.set_portable(bool(v["portable"].get()))
+                return
+        except Exception:
+            pass
         picked = v["theme"].get()
         if picked in THEME_NAMES and picked != c.get("theme"):
             self.apply_theme(picked)                 # choosing a theme sets the colours below
