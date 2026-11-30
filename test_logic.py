@@ -26,6 +26,16 @@ assert i.render() == "Ctrl+C Ctrl+Shift+T", repr(i.render())
 i.clear()
 for _ in range(3): i.feed(Key.backspace)
 assert i.render() == "⌫×3", repr(i.render())
+# Backspace takes a mistyped character back off the overlay
+i = new(space_symbol=" ")
+for ch in "pwf": i.feed(K(ch))
+i.feed(Key.backspace); i.feed(K("d"))
+assert i.render() == "pwd", repr(i.render())
+i.feed(Key.enter); i.feed(Key.backspace)            # the line is finished: show the key instead
+assert i.render() == "\u232b", repr(i.render())
+i = new(backspace_erases=False)
+for ch in "ab": i.feed(K(ch))
+i.feed(Key.backspace); assert i.render() == "ab \u232b", repr(i.render())
 i.clear(); i.mod_down("shift"); i.feed(Key.tab); i.mods.clear()
 assert i.render() == "Shift+⇥"
 i.clear(); i.mod_down("shift"); i.feed(K("A")); i.mods.clear()
