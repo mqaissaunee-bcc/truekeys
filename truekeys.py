@@ -16,10 +16,15 @@ import subprocess
 import sys
 import time
 
+APP = "TrueKeys"
+__version__ = "0.4.0"
+if __name__ == "__main__" and "--version" in sys.argv:
+    print("%s %s" % (APP, __version__))
+    sys.exit(0)
+
 from pynput import keyboard
 from pynput.keyboard import Key
 
-APP = "TrueKeys"
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
 FADE_HIDE = IS_MAC or IS_WIN      # hide the overlay by making it invisible, not by moving it away
@@ -186,6 +191,60 @@ def settings_path():
     return path
 
 
+POSITIONS = ["bottom-center", "bottom-left", "bottom-right",
+             "top-center", "top-left", "top-right", "custom"]
+# key: (kind, lowest, highest). Values outside the range are pulled back into it.
+NUMBER_RULES = {
+    "font_size": (int, 6, 300), "padding": (int, 0, 200), "margin": (int, 0, 5000),
+    "max_characters": (int, 5, 500), "history_lines": (int, 0, 5),
+    "opacity": (float, 0.2, 1.0), "clear_after_seconds": (float, 0, 3600),
+    "history_seconds": (float, 1, 3600),
+}
+CHOICE_RULES = {"position": POSITIONS, "custom_anchor": ["top", "bottom"],
+                "modifier_style": ["auto", "words", "symbols"]}
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
+
+
+def clean_settings(cfg):
+    """Make every setting the right kind of value. A settings file can be edited by hand
+    (or damaged), and one wrong value must not stop the overlay. Anything unusable goes
+    back to its default. Returns the names of the settings that were reset."""
+    reset = []
+    for key, default in DEFAULTS.items():
+        v = cfg.get(key, default)
+        ok = True
+        if key in NUMBER_RULES:
+            kind, low, high = NUMBER_RULES[key]
+            if _is_number(v):
+                v = min(high, max(low, kind(v)))
+            else:
+                ok = False
+        elif key in CHOICE_RULES:
+            ok = v in CHOICE_RULES[key]
+        elif key in ("custom_x", "custom_y"):
+            if v is not None:
+                ok = _is_number(v) and abs(v) < 100000
+                v = int(v) if ok else v
+        elif key == "key_labels":
+            ok = isinstance(v, dict) and all(isinstance(a, str) and isinstance(b, str) and len(b) <= 20
+                                             for a, b in v.items())
+        elif isinstance(default, bool):
+            ok = isinstance(v, bool)
+        elif isinstance(default, str):
+            ok = isinstance(v, str) and len(v) <= 100
+        elif isinstance(default, int):                # settings_version
+            ok = _is_number(v)
+        if ok:
+            cfg[key] = v
+        else:
+            cfg[key] = dict(default) if isinstance(default, dict) else default
+            reset.append(key)
+    return reset
+
+
 def load_settings(path):
     """Returns (settings, error_message_or_None)."""
     cfg = dict(DEFAULTS)
@@ -198,17 +257,22 @@ def load_settings(path):
         if not isinstance(data, dict):
             raise ValueError("settings must be a JSON object")
         cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
-        if int(data.get("settings_version", 1) or 1) < 2:
+        reset = clean_settings(cfg)
+        version = data.get("settings_version", 1)
+        version = int(version) if _is_number(version) else 1
+        if version < 2:
             if cfg.get("pause_hotkey") == "f9":      # old default; F-keys are media keys on a Mac
                 cfg["pause_hotkey"] = DEFAULTS["pause_hotkey"]
-        if int(data.get("settings_version", 1) or 1) < 3:
+        if version < 3:
             cfg["history_lines"] = 0                 # history is now off unless switched on
         cfg["settings_version"] = DEFAULTS["settings_version"]
         if "theme" not in data:
             cfg["theme"] = matching_theme(cfg)
+        if reset:
+            return cfg, "reset to default: " + ", ".join(reset)
         return cfg, None
     except Exception as e:  # bad JSON: keep running on defaults
-        return cfg, str(e)
+        return dict(DEFAULTS), "can't read the file, using defaults (%s)" % e
 
 
 def save_settings(path, cfg):
@@ -511,6 +575,10 @@ class MacStatusItem:
         self.item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
         self.menu = NSMenu.alloc().init()
         self.entries = {}
+        # No action, so macOS shows it greyed out: it is only there to state the version.
+        self.menu.addItem_(NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "%s %s" % (APP, __version__), None, ""))
+        self.menu.addItem_(NSMenuItem.separatorItem())
         for title, cmd in MENU_ITEMS:
             mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, b"fire:", "")
             mi.setTarget_(self.target)
@@ -571,14 +639,16 @@ class WinTrayIcon:
         def theme_item(name):
             return pystray.MenuItem(name, lambda *_: on_command("theme:" + name),
                                     checked=lambda _item: self.theme == name, radio=True)
-        items = [pystray.MenuItem("Settings…", lambda *_: on_command("settings"), default=True),
+        items = [pystray.MenuItem("%s %s" % (APP, __version__), None, enabled=False),
+                 pystray.Menu.SEPARATOR,
+                 pystray.MenuItem("Settings…", lambda *_: on_command("settings"), default=True),
                  pystray.MenuItem(lambda *_: "Resume" if self.paused else "Pause",
                                   lambda *_: on_command("pause")),
                  pystray.MenuItem(HIDE_LABEL, lambda *_: on_command("toggle_hide"),
                                   checked=lambda _item: self.hide),
                  pystray.MenuItem("Theme", pystray.Menu(*[theme_item(n) for n in THEME_NAMES])),
                  pystray.MenuItem("Quit " + APP, lambda *_: on_command("quit"))]
-        self.icon = pystray.Icon(APP, img, APP, pystray.Menu(*items))
+        self.icon = pystray.Icon(APP, img, "%s %s" % (APP, __version__), pystray.Menu(*items))
         self.icon.run_detached()
 
     def set_paused(self, paused):
@@ -655,6 +725,8 @@ class App:
         self.apply_style()
 
         self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="%s %s" % (APP, __version__), state="disabled")
+        self.menu.add_separator()
         self.menu.add_command(label="Pause / resume", command=self.toggle_pause)
         self.menu.add_command(label="Settings\u2026", command=self.open_settings_window)
         self.theme_var = tk.StringVar(value=self.cfg.get("theme", "Custom"))
@@ -677,6 +749,7 @@ class App:
                 widget.bind(seq, self.show_menu)
 
         self.quitting = False
+        self.tick_errors = 0
         self.permission_checked = False
         self.permission_state = None
         self.start_listener()
@@ -689,9 +762,9 @@ class App:
         self.theme_changed()
 
         hot = self.interp.pretty_hotkey() if self.cfg.get("pause_hotkey") else ""
-        self.say("Settings file has an error - using defaults" if err else
-                 "%s ready · menu: right-click here%s%s" % (
-                     APP, " or the menu bar icon" if self.status and IS_MAC else
+        self.say("Settings: " + err[:90] if err else
+                 "%s %s ready · menu: right-click here%s%s" % (
+                     APP, __version__, " or the menu bar icon" if self.status and IS_MAC else
                      " or the tray icon" if self.status else "", " · %s pauses" % hot if hot else ""), 5)
         if IS_MAC:
             self.root.after(1200, self.check_mac_permission)
@@ -762,7 +835,7 @@ class App:
             self.sync_vars()
             self.theme_changed()
             if err:
-                self.say("Settings file has an error: " + err[:60], 4)
+                self.say("Settings: " + err[:90], 4)
 
     def open_settings(self):
         try:
@@ -810,8 +883,7 @@ class App:
 
     BOOL_KEYS = ("bold", "clear_on_enter", "show_special_keys", "show_modifier_combos",
                  "combo_uppercase", "auto_hide_passwords", "backspace_erases")
-    POSITIONS = ["bottom-center", "bottom-left", "bottom-right",
-                 "top-center", "top-left", "top-right", "custom"]
+    POSITIONS = POSITIONS
     SPACE_CHOICES = {"␣  (open box)": "␣", "·  (dot)": "·", "blank gap": " "}
     STYLE_CHOICES = {"Automatic": "auto", "Words (Ctrl+C)": "words", "Symbols (⌘C)": "symbols"}
 
@@ -956,6 +1028,8 @@ class App:
         check("combo_uppercase", "Capitalize the letter in shortcuts (Ctrl+C, not Ctrl+c)")
         check("portable", "Keep settings beside the app (USB drive, or a PC that resets)")
 
+        ttk.Label(outer, text="%s %s" % (APP, __version__), foreground="gray").grid(
+            row=1, column=0, sticky="w", pady=(16, 0))
         btns = ttk.Frame(outer)
         btns.grid(row=1, column=0, columnspan=2, sticky="e", pady=(16, 0))
         ttk.Button(btns, text="Reset to defaults", command=self.reset_defaults).pack(side="left", padx=(0, 8))
@@ -1347,12 +1421,22 @@ class App:
         self.listener.start()
 
     def tick(self):
+        """Runs every 20 ms. Whatever goes wrong inside one pass, the next pass still runs."""
+        try:
+            if self._tick():
+                return                               # quit was chosen
+        except Exception:
+            self.tick_errors += 1
+        if not self.quitting:
+            self.root.after(20, self.tick)
+
+    def _tick(self):
         try:
             while True:
                 kind, key = self.events.get_nowait()
                 if kind == "cmd":
                     if self.run_command(key):
-                        return
+                        return True
                     continue
                 if key is None:
                     continue
@@ -1382,7 +1466,7 @@ class App:
             self.next_reload_check = now + 1.0
             self.reload_if_changed()
         self.refresh()
-        self.root.after(20, self.tick)
+        return False
 
     def quit(self, *_):
         self.quitting = True
@@ -1450,7 +1534,8 @@ def selftest(out_dir):
 
     sp = DEFAULTS["space_symbol"]
     step(10, lambda: app.cfg.update(history_lines=2))
-    step(300, lambda: note("tk", True, "Tk %s, Python %s" % (app.root.tk.eval("info patchlevel"), sys.version.split()[0])))
+    step(300, lambda: note("tk", True, "%s %s, Tk %s, Python %s" % (
+        APP, __version__, app.root.tk.eval("info patchlevel"), sys.version.split()[0])))
     step(10, lambda: note("status icon", app.status is not None or not (IS_MAC or IS_WIN), app.status_error or ""))
     if IS_MAC:
         step(1500, lambda: log.append("NOTE keyboard access reported by macOS: %r, listener alive: %r"
@@ -1558,6 +1643,19 @@ def selftest(out_dir):
                            app.root.winfo_y() + app.root.winfo_height() <= app.root.winfo_screenheight()
                            and app.root.winfo_height() > 60, app.root.geometry()))
     step(10, lambda: shot("6_custom_low"))
+    def bad_settings():           # a hand-edited file with wrong values must not stop the overlay
+        with open(app.path, "w", encoding="utf-8") as f:
+            f.write('{"max_characters": "abc", "font_size": -5, "opacity": "x", "margin": NaN,'
+                    ' "key_labels": [1], "bold": "yes", "position": 7, "settings_version": 3}')
+        app.mtime = -1
+        app.interp.clear()
+    step(10, bad_settings)
+    step(1300, lambda: typed("still here"))
+    step(400, lambda: note("bad settings are reset, overlay keeps running",
+                           app.tick_errors == 0 and app.cfg["max_characters"] == DEFAULTS["max_characters"]
+                           and app.cfg["font_size"] == 6 and "still" in app.interp.render(),
+                           "errors %d, %r" % (app.tick_errors, app.interp.render())))
+    step(10, lambda: note("no errors in the update loop", app.tick_errors == 0, str(app.tick_errors)))
     step(10, lambda: put(("cmd", "quit")))
 
     def run(i=0):
