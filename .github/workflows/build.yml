@@ -134,7 +134,9 @@ jobs:
       - name: Write checksums
         working-directory: release
         run: |
-          ls -l
+          # The Windows app arrives inside a dist/ folder; bring both apps to the top.
+          find . -mindepth 2 -type f \( -name TrueKeys.exe -o -name TrueKeys-mac.zip \) -exec mv {} . \;
+          ls -lR
           test -f TrueKeys-mac.zip && test -f TrueKeys.exe
           sha256sum TrueKeys-mac.zip TrueKeys.exe | tee SHA256SUMS.txt
       - name: Attach to release
