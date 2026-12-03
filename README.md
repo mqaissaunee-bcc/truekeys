@@ -10,6 +10,15 @@ Shows your keystrokes on screen exactly as typed, so a class can follow along:
 Get `TrueKeys-mac.zip` (Apple Silicon) or `TrueKeys.exe` from the
 [Releases page](../../releases).
 
+Each release also has a `SHA256SUMS.txt` file. To check that a download is the file
+the build produced, compare its checksum with the line in that file:
+
+    shasum -a 256 TrueKeys-mac.zip          (Mac, in Terminal)
+    Get-FileHash TrueKeys.exe               (Windows, in PowerShell)
+
+The version you are running is shown at the top of the Keys menu (tray menu on
+Windows), in the right-click menu, and at the bottom of the Settings window.
+
 ### First launch on a Mac
 
 1. Unzip and move `TrueKeys.app` to Applications.
@@ -108,4 +117,21 @@ line in Terminal is harmless if keys are showing.
 
 Every push to `main` builds both apps and runs a self-test of each on a real Mac and
 Windows machine (Actions > Build TrueKeys > Artifacts, including screenshots).
-Pushing a tag such as `v1.0.0` also attaches them to a release.
+
+To release: set `__version__` near the top of `truekeys.py`, push, then push a tag
+with the same number, such as `v0.4.0`. The release is made only if the tag matches
+the version in the app, and it carries both apps plus `SHA256SUMS.txt`.
+
+The build is locked down so that it cannot change without a change in this repository:
+
+- Packages are installed from `build-requirements/windows.txt` and `macos.txt`, which
+  pin every package to an exact version and checksum. To refresh them, edit the `.in`
+  file if needed and run, in `build-requirements/`:
+
+      uv pip compile windows.in --python-version 3.15 --python-platform x86_64-pc-windows-msvc --generate-hashes --no-header -o windows.txt
+      uv pip compile macos.in --python-version 3.15 --python-platform aarch64-apple-darwin --generate-hashes --no-header -o macos.txt
+
+- The Mac Python installer is pinned by version and checksum at the top of
+  `.github/workflows/build.yml`, and its Python Software Foundation signature is checked.
+- GitHub Actions steps are pinned to exact commits.
+- Only the release job, which runs for version tags, may write to the repository.

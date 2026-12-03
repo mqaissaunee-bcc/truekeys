@@ -90,4 +90,34 @@ for th in t.THEMES:
     print("  %-14s %5.1f:1" % (th["name"], r))
 assert t.matching_theme(dict(t.DEFAULTS)) == "Dark"
 assert t.matching_theme({"text_color": "#123456", "background_color": "#000000"}) == "Custom"
+
+# Settings validation: wrong kinds of value go back to the default, numbers are kept in range
+cfg = dict(t.DEFAULTS)
+assert t.clean_settings(cfg) == [] and cfg == t.DEFAULTS                 # the defaults are valid
+cfg = dict(t.DEFAULTS, max_characters="abc", font_size=-5, opacity=float("nan"), bold="yes",
+           key_labels=[1], position="middle", custom_x="left", margin=True, history_seconds=1e9)
+reset = t.clean_settings(cfg)
+assert sorted(reset) == ["bold", "custom_x", "key_labels", "margin", "max_characters", "opacity", "position"], reset
+assert cfg["max_characters"] == 40 and cfg["font_size"] == 6 and cfg["opacity"] == 0.88
+assert cfg["history_seconds"] == 3600 and cfg["key_labels"] == {} and cfg["bold"] is True
+cfg = dict(t.DEFAULTS, font_size=28.0, custom_x=640, custom_y=300.5, key_labels={"enter": "Enter"})
+assert t.clean_settings(cfg) == [] and cfg["font_size"] == 28 and cfg["custom_y"] == 300
+i = new(max_characters=40); i.feed(K("a")); assert i.render() == "a"
+
+import json, os, tempfile
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "s.json")
+    open(path, "w").write('{"max_characters": "abc", "theme": "Paper", "settings_version": "x"}')
+    cfg, err = t.load_settings(path)
+    assert cfg["max_characters"] == 40 and cfg["theme"] == "Paper" and "max_characters" in err, (cfg, err)
+    open(path, "w").write("{not json")
+    cfg, err = t.load_settings(path)
+    assert cfg == t.DEFAULTS and err
+    open(path, "w").write(json.dumps(dict(t.DEFAULTS, font_size=28)))
+    cfg, err = t.load_settings(path)
+    assert cfg["font_size"] == 28 and err is None
+
+import re
+assert re.fullmatch(r"\d+\.\d+\.\d+", t.__version__)
+
 print("all logic tests passed")
