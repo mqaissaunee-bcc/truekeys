@@ -2,7 +2,7 @@ name: Build TrueKeys
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, security-hardening]
     tags: ["v*", "[0-9]*"]
 
 # Building needs to read the code and nothing more. Only the release job at the
